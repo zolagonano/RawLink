@@ -45,8 +45,7 @@ const OPEN_TCP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Keepalive cadence: while the link is receive-silent, a Ping probe is
 /// scheduled at a uniformly random interval inside [PING_MIN, PING_MAX]
 /// (a fixed period would be an idle-time wire signature). Dead-peer
-/// detection semantics: PONG_TIMEOUT of receive silence with at least one
-/// unanswered probe kills the session (10 s worst case).
+/// detection gives the first dispatched probe a full response window.
 const PING_MIN: Duration = Duration::from_millis(1200);
 const PING_MAX: Duration = Duration::from_millis(3600);
 
@@ -55,7 +54,7 @@ fn jittered_ping_interval() -> Duration {
     let hi = PING_MAX.as_millis() as u64;
     Duration::from_millis(lo + (rand::RngCore::next_u64(&mut rand::rng()) % (hi - lo + 1)))
 }
-const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+const PONG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the sender re-evaluates when nothing wakes it. Covers the
 /// obfs idle tick (dummy cover frames / coalesced tail flush, see
@@ -472,7 +471,6 @@ struct SessionInner {
     open_tcp_tx: mpsc::Sender<(StreamId, OpenTcpFrame)>,
     next_pn: u64,
     next_stream_num: u32,
-    streams_total: u32,
     closing: bool,
     outgoing: VecDeque<Frame>,
     total_sent: u64,
@@ -483,9 +481,8 @@ struct SessionInner {
     last_pong: Instant,
     /// When the next keepalive probe is due (jittered, see PING_MIN/MAX).
     next_ping_at: Instant,
-    /// Pings sent since the last received packet. Reset on every recv;
-    /// drives dead-peer detection (see the keepalive block in recv_loop).
-    pings_since_recv: u32,
+    /// First dispatched probe since the last authenticated packet.
+    first_unanswered_ping: Option<Instant>,
     stats: SessionStats,
     shutdown_reason: ShutdownReason,
     /// Events that couldn't be delivered to a stream's rx_evt because
@@ -690,7 +687,6 @@ impl Session {
                 1
             },
             next_stream_num: 0,
-            streams_total: 0,
             closing: false,
             outgoing: VecDeque::new(),
             total_sent: 0,
@@ -700,7 +696,7 @@ impl Session {
             last_ping_sent: now,
             last_pong: now,
             next_ping_at: now + jittered_ping_interval(),
-            pings_since_recv: 0,
+            first_unanswered_ping: None,
             stats: SessionStats::default(),
             shutdown_reason: ShutdownReason::None,
             pending_events: HashMap::new(),
@@ -817,7 +813,6 @@ impl Session {
         let g = self.inner.lock().unwrap();
         let mut s = g.stats.clone();
         s.streams_open = g.streams.len() as u32;
-        s.streams_total = g.streams_total;
         s.session_uptime_ms = self.started_at.elapsed().as_millis() as u64;
         s
     }
@@ -867,7 +862,7 @@ impl Session {
             pings_sent: g.stats.pings_sent,
             pongs_recv: g.stats.pongs_recv,
             streams_open: g.streams.len() as u32,
-            streams_total: g.streams_total,
+            streams_total: g.stats.streams_total,
             last_recv_ago_ms: now.duration_since(g.last_recv).as_millis() as u64,
             last_send_ago_ms: now.duration_since(g.last_send).as_millis() as u64,
             last_ping_ago_ms: now.duration_since(g.last_ping_sent).as_millis() as u64,
@@ -1146,29 +1141,24 @@ fn sender_loop<C: Carrier>(
             let mut g = inner.lock().unwrap();
             let now = Instant::now();
             let since_recv = now.duration_since(g.last_recv);
-            if since_recv > PING_MIN && now >= g.next_ping_at {
-                let echo: u64 = rand::random();
-                // push_front: control frames must not queue behind bulk
-                // data in `outgoing` — a delayed probe would delay death
-                // detection by exactly the congestion duration.
-                g.outgoing.push_front(Frame::Ping(PingFrame { echo }));
-                g.last_ping_sent = now;
-                g.stats.pings_sent += 1;
-                g.pings_since_recv += 1;
-                g.next_ping_at = now + jittered_ping_interval();
-            }
-            // Dead peer: no packet of ANY kind for PONG_TIMEOUT while at
-            // least one probe went unanswered. On a healthy link ANY
-            // traffic (data, pong) refreshes last_recv and resets the
-            // counter, so a busy one-way session is never falsely killed.
-            if since_recv > PONG_TIMEOUT && g.pings_since_recv > 0 {
+            if let Some(first_ping) = g.first_unanswered_ping
+                && now.duration_since(first_ping) >= PONG_TIMEOUT
+            {
                 log::warn!(
-                    "keepalive: dead peer (no traffic for {since_recv:?}, {} unanswered probe(s))",
-                    g.pings_since_recv
+                    "keepalive: session={} no authenticated traffic for {since_recv:?}; first probe unanswered for {:?} (streams_open={}, pending_events={})",
+                    g.session_id.as_u64(),
+                    now.duration_since(first_ping),
+                    g.streams.len(),
+                    g.pending_total,
                 );
                 drop(g);
                 signal_shutdown(&inner, &alive, ShutdownReason::KeepaliveTimeout);
                 return;
+            }
+            if since_recv > PING_MIN && now >= g.next_ping_at {
+                let echo: u64 = rand::random();
+                g.outgoing.push_front(Frame::Ping(PingFrame { echo }));
+                g.next_ping_at = now + jittered_ping_interval();
             }
         }
         // ---- 4) Pack + write until nothing is left to send. ----
@@ -1208,8 +1198,9 @@ fn pack_and_send_all<C: Carrier>(
     let mut sent = 0usize;
     while budget > 0 {
         match pack_one(inner, carrier_mtu, mode) {
-            Ok(Some(packet)) => {
+            Ok(Some((packet, pings))) => {
                 budget -= 1;
+                let probe_started_at = (pings > 0).then(Instant::now);
                 // carrier.send() (for TCP) combines the length prefix +
                 // packet into ONE write_all call — 2 syscalls per packet
                 // total instead of 3.
@@ -1220,6 +1211,16 @@ fn pack_and_send_all<C: Carrier>(
                         g.last_send = Instant::now();
                         g.stats.packets_sent += 1;
                         g.stats.bytes_sent += packet.len() as u64;
+                        if let Some(started_at) = probe_started_at {
+                            let sent_at = g.last_send;
+                            g.last_ping_sent = sent_at;
+                            g.stats.pings_sent += pings;
+                            // Traffic can arrive while carrier.send() is in
+                            // progress, including the reply to this probe.
+                            if g.last_recv < started_at {
+                                g.first_unanswered_ping.get_or_insert(sent_at);
+                            }
+                        }
                     }
                     Err(e) => {
                         log::warn!("sender: carrier send fatal: {e}");
@@ -1245,7 +1246,7 @@ fn pack_one(
     inner: &Arc<Mutex<SessionInner>>,
     carrier_mtu: usize,
     mode: crate::config::TransportMode,
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Option<(Vec<u8>, u64)>, Error> {
     // Phase 1 (under lock): frame pops + body encode +
     // key/PN handoff. Phase 2 (lock released): AES-GCM encryption — up to
     // ~64 KiB of crypto must never stall the recv thread or app threads.
@@ -1268,7 +1269,7 @@ fn pack_one(
     let mut wire = Vec::with_capacity(HEADER_LEN + ct.len());
     wire.extend_from_slice(&aad);
     wire.extend_from_slice(&ct);
-    Ok(Some(wire))
+    Ok(Some((wire, b.pings)))
 }
 
 /// What [`build_body_locked`] hands its caller: the encoded packet body
@@ -1279,6 +1280,7 @@ struct BuiltPacket {
     tk: crate::crypto::TrafficKey,
     sid: u64,
     pn: u64,
+    pings: u64,
 }
 
 /// Pop frames and encode one packet BODY (see [`BuiltPacket`]).
@@ -1295,6 +1297,7 @@ fn build_body_locked(
     // DATA/CloseStream bytes — caught by wire-level divergence tests).
     let mut body: Vec<u8> = Vec::with_capacity(carrier_mtu);
     let mut frames: Vec<Frame> = Vec::new();
+    let mut pings = 0;
     {
         let max_frames = mode.max_frames_per_packet();
         let max_body = carrier_mtu.saturating_sub(HEADER_LEN + crate::config::AEAD_TAG_LEN);
@@ -1308,6 +1311,9 @@ fn build_body_locked(
                 break;
             }
             let f = g.outgoing.pop_front().unwrap();
+            if matches!(f, Frame::Ping(_)) {
+                pings += 1;
+            }
             f.encode_into(&mut body);
             frames.push(f);
         }
@@ -1408,6 +1414,7 @@ fn build_body_locked(
             body,
             tk: g.keys.for_dir(dir).clone(),
             sid: g.session_id.as_u64(),
+            pings,
             pn: {
                 let pn = g.next_pn;
                 g.next_pn += 1;
@@ -1467,6 +1474,7 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
     );
     g.outgoing
         .push_back(Frame::OpenStream(OpenStreamFrame { stream_id: sid.0 }));
+    g.stats.streams_total += 1;
     let waker = Arc::clone(&g.waker);
     Ok(Stream::new(sid, tx_cmd, rx_evt, rx_evt_depth, waker, inner))
 }
@@ -1608,8 +1616,6 @@ fn handle_packet(inner: &Arc<Mutex<SessionInner>>, bytes: &[u8]) -> Result<bool,
     let tk = {
         let mut g = inner.lock().unwrap();
         g.stats.packets_recv += 1;
-        g.last_recv = Instant::now();
-        g.pings_since_recv = 0;
         if g.session_id.as_u64() != header.session_id {
             return Err(Error::Auth("session_id mismatch".into()));
         }
@@ -1630,6 +1636,8 @@ fn handle_packet(inner: &Arc<Mutex<SessionInner>>, bytes: &[u8]) -> Result<bool,
     // 64-frame packet).
     let mut g = inner.lock().unwrap();
     g.recv_replay.mark(pn);
+    g.last_recv = Instant::now();
+    g.first_unanswered_ping = None;
     // bytes_recv tracks WIRE bytes received (encrypted + header).
     g.stats.bytes_recv += bytes.len() as u64;
     // Drain pending events BEFORE processing new frames — events queued

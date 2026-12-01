@@ -457,6 +457,7 @@ impl Carrier for TcpCarrier {
                 }
                 Ok(n) => rb.buf.extend_from_slice(&tmp[..n]),
                 Err(e) => match e.kind() {
+                    std::io::ErrorKind::Interrupted => continue,
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
                         return Ok(None);
                     }
