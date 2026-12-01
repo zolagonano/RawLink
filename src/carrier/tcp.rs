@@ -5,13 +5,15 @@ use crate::obfs::{self, ObfsMode};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const TCP_MTU: usize = 65535;
 /// Outbound TCP connect timeout — without it a black-holed address parks
 /// the calling thread for the OS default (~130s) and stalls the client
 /// reconnection manager or a server-side dial.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DATA_READ_TIMEOUT: Duration = Duration::from_millis(5);
+const DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Stack buffer for the length-prefixed single write. A max-size packet
 /// is 2 + 65535 bytes; writing prefix and payload as ONE syscall avoids
 /// a stray 2-byte segment per packet (extra skb + delayed-ACK interaction
@@ -123,6 +125,13 @@ pub(crate) enum StreamReadHalf {
     Obfs(Box<obfs::ObfReadHalf>, RecvMask),
 }
 impl StreamReadHalf {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s, _) => s,
+            Self::Obfs(o, _) => o.socket(),
+        }
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(s, _) => s.read(buf),
@@ -266,6 +275,29 @@ impl TcpCarrier {
     fn mark_eof(&self) {
         self.eof.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+
+    fn finish_write(
+        &self,
+        op: &'static str,
+        started: Instant,
+        result: std::io::Result<()>,
+    ) -> Result<(), Error> {
+        result.map_err(|e| {
+            use std::io::ErrorKind as K;
+            let detail = match e.kind() {
+                K::TimedOut | K::WouldBlock => {
+                    self.mark_eof();
+                    format!("write stalled for {:?}: {e}", started.elapsed())
+                }
+                K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted | K::NotConnected => {
+                    self.mark_eof();
+                    e.to_string()
+                }
+                _ => e.to_string(),
+            };
+            Error::Carrier(CarrierError::new("tcp", op, detail))
+        })
+    }
 }
 
 /// Shared constructor body for every connect/accept path. `client_ctx`
@@ -287,13 +319,6 @@ fn self_from_connected(
     // depends on how much data can be in flight while the receiver's
     // event loop is between polls.
     tune_socket(&s);
-    // WRITE TIMEOUT: prevents the writer thread from blocking
-    // forever in write_all() when the peer stops reading. Without
-    // this, a slow/dead peer causes the writer to block, which
-    // fills the send_queue, which blocks the recv_loop, which
-    // prevents carrier.recv() from draining, which eventually
-    // kills the session via carrier timeout.
-    s.set_write_timeout(Some(Duration::from_secs(30))).ok();
     // ---- header masks ----
     let (send_mask, recv_mask) = match client_sid {
         Some(sid) => (
@@ -315,7 +340,6 @@ fn self_from_connected(
     };
     let (read_half, write_half) = match obfs {
         None => {
-            s.set_read_timeout(Some(Duration::from_millis(5))).ok();
             let write_stream = s
                 .try_clone()
                 .map_err(|e| Error::Carrier(CarrierError::new("tcp", "clone", format!("{e}"))))?;
@@ -325,9 +349,7 @@ fn self_from_connected(
             )
         }
         Some(mode) => {
-            // The obfs handshake runs with its own 10s deadlines (set
-            // inside the handshake functions); the data-phase 5ms poll
-            // timeout is restored afterwards on the read half.
+            // The obfs handshake runs with its own deadlines.
             match mode {
                 ObfsMode::Rand(cfg) => {
                     let (rh, wh) = if client_sid.is_some() {
@@ -335,7 +357,6 @@ fn self_from_connected(
                     } else {
                         obfs::server_handshake(s, &psk, &cfg)?
                     };
-                    rh.set_data_read_timeout(Duration::from_millis(5));
                     (
                         StreamReadHalf::Obfs(Box::new(rh), recv_mask),
                         StreamWriteHalf::Obfs(Box::new(wh), send_mask),
@@ -350,7 +371,6 @@ fn self_from_connected(
                     } else {
                         crate::obfs_ssh::server_handshake(s, &psk, &cfg)?
                     };
-                    rh.set_data_read_timeout(Duration::from_millis(5));
                     (
                         StreamReadHalf::Obfs(Box::new(rh), recv_mask),
                         StreamWriteHalf::Obfs(Box::new(wh), send_mask),
@@ -359,6 +379,15 @@ fn self_from_connected(
             }
         }
     };
+    // Both halves share the same socket options. Set the data timeouts
+    // after the handshake so it cannot leave its shorter write limit behind.
+    let socket = read_half.socket();
+    socket
+        .set_read_timeout(Some(DATA_READ_TIMEOUT))
+        .and_then(|()| socket.set_write_timeout(Some(DATA_WRITE_TIMEOUT)))
+        .map_err(|e| {
+            Error::Carrier(CarrierError::new("tcp", "set data timeouts", e.to_string()))
+        })?;
     Ok(TcpCarrier {
         read_stream: Mutex::new(read_half),
         write_stream: Mutex::new(write_half),
@@ -390,37 +419,9 @@ impl Carrier for TcpCarrier {
         }
         // Use write_stream (separate from read_stream) so the recv_loop
         // can read concurrently even when we're blocked on write_all.
-        let write_res = self.write_stream.lock().unwrap().write_frame(pkt);
-        match write_res {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                use std::io::ErrorKind as K;
-                match e.kind() {
-                    K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted | K::NotConnected => {
-                        self.mark_eof();
-                        Err(Error::Carrier(CarrierError::new(
-                            "tcp",
-                            "write",
-                            format!("{e}"),
-                        )))
-                    }
-                    K::TimedOut | K::WouldBlock => {
-                        log::warn!("tcp: write timeout after 30s (peer not draining), marking EOF");
-                        self.mark_eof();
-                        Err(Error::Carrier(CarrierError::new(
-                            "tcp",
-                            "write",
-                            format!("{e}"),
-                        )))
-                    }
-                    _ => Err(Error::Carrier(CarrierError::new(
-                        "tcp",
-                        "write",
-                        format!("{e}"),
-                    ))),
-                }
-            }
-        }
+        let started = Instant::now();
+        let result = self.write_stream.lock().unwrap().write_frame(pkt);
+        self.finish_write("write", started, result)
     }
     fn recv(&self) -> Result<Option<(TcpAddr, Vec<u8>)>, Error> {
         if self.eof.load(std::sync::atomic::Ordering::Relaxed) {
@@ -457,6 +458,7 @@ impl Carrier for TcpCarrier {
                 }
                 Ok(n) => rb.buf.extend_from_slice(&tmp[..n]),
                 Err(e) => match e.kind() {
+                    std::io::ErrorKind::Interrupted => continue,
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
                         return Ok(None);
                     }
@@ -499,27 +501,9 @@ impl Carrier for TcpCarrier {
     /// exist to prevent. A writer blocking on write_all is ordinary TCP
     /// backpressure and is safe.)
     fn idle_tick(&self) -> Result<(), Error> {
-        let res = self.write_stream.lock().unwrap().maybe_send_dummy();
-        match res {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                use std::io::ErrorKind as K;
-                match e.kind() {
-                    K::BrokenPipe
-                    | K::ConnectionReset
-                    | K::ConnectionAborted
-                    | K::NotConnected
-                    | K::TimedOut
-                    | K::WouldBlock => self.mark_eof(),
-                    _ => {}
-                }
-                Err(Error::Carrier(CarrierError::new(
-                    "tcp",
-                    "idle_tick",
-                    format!("{e}"),
-                )))
-            }
-        }
+        let started = Instant::now();
+        let result = self.write_stream.lock().unwrap().maybe_send_dummy();
+        self.finish_write("idle_tick", started, result)
     }
 }
 
@@ -584,5 +568,38 @@ impl TcpListenerCarrier {
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.local.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obfs_handshake_restores_socket_data_timeouts() {
+        let psk = [0x42; 32];
+        for mode in [
+            ObfsMode::Rand(obfs::ObfsConfig::default()),
+            ObfsMode::Ssh(crate::obfs_ssh::SshObfsConfig::default()),
+        ] {
+            let listener =
+                TcpListenerCarrier::bind_obfs("127.0.0.1:0".parse().unwrap(), &psk, &mode).unwrap();
+            let addr = listener.local_addr();
+            let accept = std::thread::spawn(move || listener.accept().unwrap());
+            let client = TcpCarrier::connect_obfs(addr, &psk, &[0; 8], &mode).unwrap();
+            let server = accept.join().unwrap();
+
+            for carrier in [client, server] {
+                let read = carrier.read_stream.lock().unwrap();
+                assert_eq!(
+                    read.socket().read_timeout().unwrap(),
+                    Some(DATA_READ_TIMEOUT)
+                );
+                assert_eq!(
+                    read.socket().write_timeout().unwrap(),
+                    Some(DATA_WRITE_TIMEOUT)
+                );
+            }
+        }
     }
 }

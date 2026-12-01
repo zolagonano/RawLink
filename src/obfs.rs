@@ -665,8 +665,8 @@ pub struct ObfReadHalf {
 }
 
 impl ObfReadHalf {
-    pub(crate) fn set_data_read_timeout(&self, d: Duration) {
-        let _ = self.stream.set_read_timeout(Some(d));
+    pub(crate) fn socket(&self) -> &TcpStream {
+        &self.stream
     }
 
     fn compact_wire(&mut self) {
