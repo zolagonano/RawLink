@@ -305,11 +305,11 @@ fn max_streams_per_session_is_enforced() {
     };
     let client = Session::connect_pre_shared(ca, PSK, cfg.clone()).unwrap();
     let sid = SessionId::from_u64(client.session_id());
-    let _server = Session::accept_pre_shared(cb, sid, PSK, cfg).unwrap();
+    let server = Session::accept_pre_shared(cb, sid, PSK, cfg).unwrap();
 
     let s1 = client.open_stream().unwrap();
     let s2 = client.open_stream().unwrap();
-    let _ = (s1, s2);
+    assert!(wait_until(5000, || server.stats().streams_open == 2));
     let err = client
         .open_stream()
         .err()
@@ -320,6 +320,7 @@ fn max_streams_per_session_is_enforced() {
     );
     // The session must remain alive and usable after the rejection.
     assert!(client.is_alive());
+    drop((s1, s2));
 }
 
 #[test]
@@ -413,6 +414,61 @@ fn dropping_a_half_closed_stream_rejects_peer_writes() {
         client.stats().streams_open == 0 && server.stats().streams_open == 0
     }));
     assert!(server_stream.write(b"no consumer").is_err());
+    assert!(client.is_alive() && server.is_alive());
+}
+
+#[test]
+fn stalled_reader_releases_backpressure_for_other_streams() {
+    let (ca, cb) = TestCarrier::pair(false);
+    let client = Session::connect_pre_shared(ca, PSK, Config::default()).unwrap();
+    let sid = SessionId::from_u64(client.session_id());
+    let server = Arc::new(Session::accept_pre_shared(cb, sid, PSK, Config::default()).unwrap());
+
+    let stalled = client.open_stream().unwrap();
+    stalled.open_tcp(1, vec![127, 0, 0, 1], 8080).unwrap();
+    let (producer, _) = server.accept_open_tcp().unwrap();
+    let producer = Arc::new(producer);
+    let writer = Arc::clone(&producer);
+    thread::spawn(move || {
+        let chunk = [0x5a; rawlink::session::MAX_DATA_FRAME];
+        for _ in 0..1280 {
+            if writer.write(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Keep the first stream alive without reading until it backs up the
+    // entire carrier. A second request must still complete on this session.
+    assert!(wait_until(5000, || {
+        let metrics = client.metrics();
+        metrics.pending_events_depth >= metrics.pending_events_soft_limit
+    }));
+    let sibling = client.open_stream().unwrap();
+    sibling.open_tcp(1, vec![127, 0, 0, 1], 8081).unwrap();
+    let server_worker = Arc::clone(&server);
+    thread::spawn(move || {
+        let (stream, _) = server_worker.accept_open_tcp().unwrap();
+        stream.send_open_tcp_response(0, "").unwrap();
+        assert_eq!(stream.read().unwrap(), b"hello");
+        stream.write(b"world").unwrap();
+        stream.close().unwrap();
+    });
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let response = sibling.wait_for_open_tcp_response().unwrap();
+        assert_eq!(response.status, 0);
+        sibling.write(b"hello").unwrap();
+        sibling.close().unwrap();
+        let _ = tx.send(sibling.read().unwrap());
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(8))
+            .expect("sibling stream stalled"),
+        b"world"
+    );
+    assert!(producer.write(b"stream was reset").is_err());
+    assert!(stalled.write(b"stream was reset").is_err());
     assert!(client.is_alive() && server.is_alive());
 }
 
