@@ -17,8 +17,9 @@ use crate::packet::PacketHeader;
 use crate::stream::StreamId;
 use rand::RngCore;
 use std::collections::{HashMap, VecDeque};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -183,7 +184,7 @@ pub struct Stream {
     pub stream_id: StreamId,
     tx_cmd: mpsc::SyncSender<StreamCommand>,
     rx_evt: Mutex<mpsc::Receiver<StreamEvent>>,
-    closed: Mutex<bool>,
+    inner: Weak<Mutex<SessionInner>>,
     /// Wakes the session's send thread — every send-side API call ends
     /// with a notify so the command is packed within microseconds, not
     /// on the next poll tick.
@@ -221,24 +222,22 @@ impl Stream {
         rx: mpsc::Receiver<StreamEvent>,
         rx_evt_depth: Arc<AtomicU64>,
         waker: Arc<SendWaker>,
+        inner: &Arc<Mutex<SessionInner>>,
     ) -> Self {
         Self {
             stream_id: sid,
             tx_cmd: tx,
             rx_evt: Mutex::new(rx),
-            closed: Mutex::new(false),
+            inner: Arc::downgrade(inner),
             waker,
             rx_evt_depth,
             pending_data: Mutex::new(VecDeque::new()),
         }
     }
     pub fn write(&self, data: &[u8]) -> Result<usize, Error> {
-        // We do NOT check the `closed` flag here: it is set by read() on
-        // PeerFin — the PEER closed its write side — while our write side
-        // may still have data to send (half-open). tx_cmd.send() errors
-        // once the stream is actually cleaned up, which is the correct
-        // signal. Zero-length writes are rejected: an empty DATA frame
-        // would be indistinguishable from PeerFin on the receiving side.
+        // A peer FIN leaves our write side open. A reset drops the command
+        // receiver, also waking writers blocked on a full channel.
+        // An empty DATA frame would be indistinguishable from PeerFin.
         if data.is_empty() {
             return Ok(0);
         }
@@ -265,13 +264,11 @@ impl Stream {
                 Ok(StreamEvent::PeerFin) => {
                     self.rx_evt_depth
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    *self.closed.lock().unwrap() = true;
                     return Ok(Vec::new());
                 }
                 Ok(StreamEvent::PeerReset(_)) => {
                     self.rx_evt_depth
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    *self.closed.lock().unwrap() = true;
                     return Err(Error::Application("reset".into()));
                 }
                 Ok(StreamEvent::OpenTcpResponse(_)) => {
@@ -279,11 +276,12 @@ impl Stream {
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                Ok(StreamEvent::SessionClosed) | Err(_) => {
-                    // The channel is closed — depth is no longer meaningful.
-                    *self.closed.lock().unwrap() = true;
+                Ok(StreamEvent::SessionClosed) => {
+                    self.rx_evt_depth
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     return Err(Error::Application("session closed".into()));
                 }
+                Err(_) => return Err(Error::Application("stream closed".into())),
             }
         }
     }
@@ -314,18 +312,20 @@ impl Stream {
                     self.rx_evt_depth
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     // Peer closed before answering the dial.
-                    *self.closed.lock().unwrap() = true;
                     return Err(Error::Application("closed".into()));
                 }
                 Ok(StreamEvent::PeerReset(_)) => {
                     self.rx_evt_depth
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    *self.closed.lock().unwrap() = true;
                     return Err(Error::Application("reset".into()));
                 }
-                Ok(StreamEvent::SessionClosed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    *self.closed.lock().unwrap() = true;
+                Ok(StreamEvent::SessionClosed) => {
+                    self.rx_evt_depth
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     return Err(Error::Application("session closed".into()));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Application("stream closed".into()));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(Error::Timeout("open_tcp response timed out".into()));
@@ -340,6 +340,28 @@ impl Stream {
         self.waker.notify();
         Ok(())
     }
+    /// Abort both directions without waiting for queued writes to drain.
+    pub(crate) fn abort(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            reset_stream(&mut inner.lock().unwrap(), self.stream_id, 0);
+            self.waker.notify();
+        }
+    }
+
+    /// Let a reset interrupt a bridge even while it is blocked in socket I/O.
+    pub(crate) fn attach_socket(&self, socket: &Arc<TcpStream>) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let mut g = inner.lock().unwrap();
+        if let Some(ds) = g.streams.get_mut(&self.stream_id) {
+            ds.socket = Arc::downgrade(socket);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn open_tcp(&self, atyp: u8, addr: Vec<u8>, port: u16) -> Result<(), Error> {
         self.tx_cmd
             .send(StreamCommand::OpenTcp(atyp, addr, port))
@@ -362,7 +384,7 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         // try_send: Drop must never block on a full command channel. If all
-        // 4 slots hold queued Writes, the driver still learns about the drop
+        // slots hold queued Writes, the driver still learns about the drop
         // via channel disconnect when the last Stream handle goes away —
         // and a missed Drop command only delays cleanup, never loses data.
         let _ = self.tx_cmd.try_send(StreamCommand::Drop);
@@ -394,6 +416,8 @@ struct DriverStream {
     close_stream_sent: bool,
     /// Set to true when peer's CloseStream frame has been received.
     fin_recv: bool,
+    handle_dropped: bool,
+    socket: Weak<TcpStream>,
     /// Shared counter for rx_evt in-flight events. Incremented by
     /// the producer (recv_loop in dispatch_frame) BEFORE the send so
     /// we can detect saturation even when the send itself blocks.
@@ -410,6 +434,14 @@ struct DriverStream {
     /// on an ordered carrier any deviation is a duplicate/replay or an
     /// injection (the wire offset field was previously never validated).
     recv_next_offset: u64,
+}
+
+impl DriverStream {
+    fn shutdown_socket(&self) {
+        if let Some(socket) = self.socket.upgrade() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 impl Drop for DriverStream {
@@ -750,7 +782,7 @@ impl Session {
                         Some((tx_cmd, rx_evt, rx_evt_depth)) => {
                             let waker = Arc::clone(&self.inner.lock().unwrap().waker);
                             return Ok((
-                                Stream::new(sid, tx_cmd, rx_evt, rx_evt_depth, waker),
+                                Stream::new(sid, tx_cmd, rx_evt, rx_evt_depth, waker, &self.inner),
                                 otc,
                             ));
                         }
@@ -910,10 +942,13 @@ fn signal_shutdown(
     g.unclaimed.clear();
     g.pending_events.clear();
     g.pending_total = 0;
+    g.data_seq.clear();
+    g.last_data_delivered.clear();
     drop(g); // release lock before doing anything else
-    // The DriverStreams are dropped here, which drops the tx_evt
-    // and rx_cmd — waking up bridge threads.
-    drop(drained);
+    for (_, ds) in drained {
+        ds.shutdown_socket();
+        // Dropping tx_evt and rx_cmd also wakes up bridge threads.
+    }
 }
 
 fn recv_loop<C: Carrier>(
@@ -1203,29 +1238,19 @@ fn pack_and_send_all<C: Carrier>(
     sent
 }
 
-/// Build ONE packet. One lock pass covers the outgoing-depth check and
-/// the frame pops; encryption happens after the lock is released (up to
+/// Build ONE packet. One lock pass covers the frame pops;
+/// encryption happens after the lock is released (up to
 /// ~64 KiB of AES-GCM never stalls the recv thread or app threads).
-///
-/// Outgoing frame-queue cap note: `outgoing` only ever holds CONTROL
-/// frames (Ping/Pong/Reset/ConnectionClose/OpenStream/OpenTcp/Response)
-/// — bulk data is packed straight from the per-stream send buffers — so
-/// MAX_OUTGOING_DEPTH (512) is deep headroom, not a throughput limiter.
-const MAX_OUTGOING_DEPTH: usize = 512;
-
 fn pack_one(
     inner: &Arc<Mutex<SessionInner>>,
     carrier_mtu: usize,
     mode: crate::config::TransportMode,
 ) -> Result<Option<Vec<u8>>, Error> {
-    // Phase 1 (under lock): depth check + frame pops + body encode +
+    // Phase 1 (under lock): frame pops + body encode +
     // key/PN handoff. Phase 2 (lock released): AES-GCM encryption — up to
     // ~64 KiB of crypto must never stall the recv thread or app threads.
     let built = {
         let mut g = inner.lock().unwrap();
-        if g.outgoing.len() >= MAX_OUTGOING_DEPTH {
-            return Ok(None);
-        }
         build_body_locked(&mut g, carrier_mtu, mode)?
     };
     let Some(b) = built else { return Ok(None) };
@@ -1432,6 +1457,8 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
             fin_sent: false,
             close_stream_sent: false,
             fin_recv: false,
+            handle_dropped: false,
+            socket: Weak::new(),
             sid_log: sid,
             data_bytes_dispatched: 0,
             rx_evt_depth: Arc::clone(&rx_evt_depth),
@@ -1441,50 +1468,34 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
     g.outgoing
         .push_back(Frame::OpenStream(OpenStreamFrame { stream_id: sid.0 }));
     let waker = Arc::clone(&g.waker);
-    Ok(Stream::new(sid, tx_cmd, rx_evt, rx_evt_depth, waker))
+    Ok(Stream::new(sid, tx_cmd, rx_evt, rx_evt_depth, waker, inner))
 }
 fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
-    // ONE critical section for the whole drain pass. try_recv never blocks,
-    // so holding the lock here is safe — the old code acquired the global
-    // lock TWICE per command (cap check + try_recv), which under load meant
-    // hundreds of acquisitions per tick.
+    // try_recv never blocks, so one lock covers the whole drain pass.
+    let mut g = inner.lock().unwrap();
+    let send_window = g.config.windows.stream_send_window;
     let mut all_cmds: Vec<(StreamId, StreamCommand)> = Vec::new();
-    // Streams whose last Stream handle was DROPPED (rx_cmd disconnected
-    // after the queued commands drained). This is the reliable drop signal:
-    // Stream::Drop's try_send(Drop) hint can be lost when the command
-    // channel is full of queued Writes, but the channel disconnect is
-    // observable unconditionally once every queued command is drained.
-    let mut handle_dropped: Vec<StreamId> = Vec::new();
-    {
-        let g = inner.lock().unwrap();
-        for (sid, ds) in g.streams.iter() {
-            loop {
-                if ds.send_buf_bytes >= g.config.windows.stream_send_window {
-                    break;
-                }
-                match ds.rx_cmd.try_recv() {
-                    Ok(c) => all_cmds.push((*sid, c)),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        handle_dropped.push(*sid);
-                        break;
+    for (sid, ds) in g.streams.iter_mut() {
+        let mut bytes = ds.send_buf_bytes;
+        // Count writes gathered in this pass too; a writer may refill the
+        // channel while we're draining it.
+        while bytes < send_window {
+            match ds.rx_cmd.try_recv() {
+                Ok(cmd) => {
+                    if let StreamCommand::Write(data) = &cmd {
+                        bytes += data.len() as u64;
                     }
+                    all_cmds.push((*sid, cmd));
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The Drop hint can be lost when the channel is full.
+                    ds.handle_dropped = true;
+                    ds.fin_sent = true;
+                    break;
                 }
             }
         }
-    }
-    if all_cmds.is_empty() && handle_dropped.is_empty() {
-        return;
-    }
-    let mut g = inner.lock().unwrap();
-    for sid in handle_dropped {
-        if let Some(ds) = g.streams.get_mut(&sid)
-            && !ds.fin_sent {
-                ds.fin_sent = true;
-                log::debug!(
-                    "fin_sent set sid={sid:?} (Stream handle dropped, rx_cmd disconnected)"
-                );
-            }
     }
     for (sid, cmd) in all_cmds {
         let Some(ds) = g.streams.get_mut(&sid) else {
@@ -1502,12 +1513,7 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
                 log::debug!("fin_sent set sid={:?} (Close command drained)", sid);
             }
             StreamCommand::Reset(code) => {
-                let fo = ds.next_offset;
-                g.outgoing.push_back(Frame::ResetStream(ResetStreamFrame {
-                    stream_id: sid.0,
-                    code,
-                    final_offset: fo,
-                }));
+                reset_stream(&mut g, sid, code);
             }
             StreamCommand::OpenTcp(atyp, addr, port) => {
                 g.outgoing.push_back(Frame::OpenTcp(OpenTcpFrame {
@@ -1526,15 +1532,8 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
                     }));
             }
             StreamCommand::Drop => {
-                // The application dropped its last Stream handle without an
-                // explicit close() — e.g. the SOCKS5 handler bailing out on
-                // a dial failure or a handshake timeout. Treating this as a
-                // local close makes the stream dead-cleanup-eligible (and
-                // emits our CloseStream so the PEER can reclaim its half
-                // too). The old no-op leaked one DriverStream in the session
-                // table per abandoned stream, forever.
+                ds.handle_dropped = true;
                 ds.fin_sent = true;
-                log::debug!("fin_sent set sid={sid:?} (Stream dropped without close)");
             }
         }
     }
@@ -1549,21 +1548,54 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
     // BEFORE the CloseStream frame was actually emitted, causing the
     // peer to never see PeerFin — leading to a hung SOCKS5 client and
     // the user-visible "carrier EOF" symptom on the next iteration.
-    let dead: Vec<StreamId> = g
+    let dead: Vec<_> = g
         .streams
         .iter()
-        .filter(|(_, ds)| {
-            ds.fin_sent && ds.fin_recv && ds.close_stream_sent && ds.send_buf.is_empty()
+        .filter_map(|(&sid, ds)| {
+            if !ds.send_buf.is_empty() {
+                return None;
+            }
+            if ds.handle_dropped && !ds.fin_recv {
+                return Some((sid, true));
+            }
+            (ds.fin_sent && ds.fin_recv && ds.close_stream_sent).then_some((sid, false))
         })
-        .map(|(sid, _)| *sid)
         .collect();
-    for sid in &dead {
-        g.streams.remove(sid);
-        // Also drop any still-unclaimed channel halves for the same stream
-        // (peer-opened stream that died before the app accepted it) — the
-        // old code leaked these until session end.
-        g.unclaimed.remove(sid);
-        log::debug!("cleaned up dead stream {sid:?}");
+    for (sid, abandoned) in dead {
+        if abandoned {
+            // The handle is gone, so there is no consumer for the peer's
+            // remaining output. Data and control already queued by the app
+            // have been packed or will precede the reset in outgoing.
+            reset_stream(&mut g, sid, 0);
+        } else {
+            remove_stream(&mut g, sid);
+        }
+    }
+}
+
+fn remove_stream(g: &mut SessionInner, sid: StreamId) -> Option<DriverStream> {
+    g.unclaimed.remove(&sid);
+    g.data_seq.remove(&sid);
+    g.last_data_delivered.remove(&sid);
+    g.streams.remove(&sid)
+}
+
+fn discard_pending(g: &mut SessionInner, sid: StreamId) -> usize {
+    let count = g.pending_events.remove(&sid).map_or(0, |q| q.len());
+    g.pending_total -= count;
+    count
+}
+
+fn reset_stream(g: &mut SessionInner, sid: StreamId, code: u8) {
+    if let Some(ds) = remove_stream(g, sid) {
+        ds.shutdown_socket();
+        discard_pending(g, sid);
+        g.outgoing.push_back(Frame::ResetStream(ResetStreamFrame {
+            stream_id: sid.0,
+            code,
+            final_offset: ds.next_offset,
+        }));
+        g.outgoing_added = true;
     }
 }
 fn handle_packet(inner: &Arc<Mutex<SessionInner>>, bytes: &[u8]) -> Result<bool, Error> {
@@ -1638,7 +1670,7 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
                 Ok(()) => {
                     delivered_any = true;
                     g.pending_total -= 1;
-                    if seq > 0 {
+                    if seq > 0 && g.streams.contains_key(&sid) {
                         check_order(g, sid, seq);
                     }
                 }
@@ -1650,9 +1682,11 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
                     }
                     break;
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    // Stream handle gone — drop the event.
+                Err(mpsc::TrySendError::Disconnected(evt)) => {
                     g.pending_total -= 1;
+                    let discarded = discard_pending(g, sid);
+                    reset_if_abandoned(g, sid, evt, discarded + 1);
+                    break;
                 }
             }
         }
@@ -1710,8 +1744,20 @@ fn deliver_event(
             g.pending_total += 1;
             *all_delivered = false;
         }
-        Err(mpsc::TrySendError::Disconnected(_)) => {
-            // Stream handle dropped — nothing to deliver to.
+        Err(mpsc::TrySendError::Disconnected(evt)) => {
+            reset_if_abandoned(g, sid, evt, 1);
+        }
+    }
+}
+
+fn reset_if_abandoned(g: &mut SessionInner, sid: StreamId, evt: StreamEvent, discarded: usize) {
+    if let Some(ds) = g.streams.get(&sid) {
+        ds.rx_evt_depth
+            .fetch_sub(discarded as u64, std::sync::atomic::Ordering::Relaxed);
+        // A live producer with no consumer must stop immediately. If the
+        // peer already sent FIN, let any queued outbound data finish.
+        if !ds.fin_recv && matches!(evt, StreamEvent::Data(_)) {
+            reset_stream(g, sid, 0);
         }
     }
 }
@@ -1820,6 +1866,8 @@ fn dispatch_frame(
                         fin_sent: false,
                         close_stream_sent: false,
                         fin_recv: false,
+                        handle_dropped: false,
+                        socket: Weak::new(),
                         sid_log: sid,
                         data_bytes_dispatched: 0,
                         rx_evt_depth: Arc::clone(&rx_evt_depth),
@@ -1842,22 +1890,19 @@ fn dispatch_frame(
         }
         Frame::ResetStream(r) => {
             let sid = StreamId(r.stream_id);
-            if let Some(ds) = g.streams.get_mut(&sid) {
-                // A reset terminates the stream in BOTH directions: mark
-                // fin_recv so the dead-stream cleanup in
-                // drain_stream_commands can reclaim it once the local
-                // side closes too. Without this, a reset stream stayed in
-                // `streams` forever (fin_recv was never set) — a slow
-                // memory leak on every peer reset. Drop any buffered
-                // outbound data as well: it would never be read by the
-                // peer and would block cleanup until the window drained.
-                ds.fin_recv = true;
-                ds.send_buf.clear();
-                ds.send_buf_bytes = 0;
+            if let Some(ds) = remove_stream(g, sid) {
+                // Reset is terminal in both directions. Don't wait for
+                // event or command space before releasing the stream.
+                ds.shutdown_socket();
+                let discarded = discard_pending(g, sid);
+                ds.rx_evt_depth
+                    .fetch_sub(discarded as u64, std::sync::atomic::Ordering::Relaxed);
                 ds.rx_evt_depth
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let tx = ds.tx_evt.clone();
-                deliver_event(g, sid, tx, StreamEvent::PeerReset(r.code), all_delivered);
+                if ds.tx_evt.try_send(StreamEvent::PeerReset(r.code)).is_err() {
+                    ds.rx_evt_depth
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         Frame::OpenTcp(o) => {

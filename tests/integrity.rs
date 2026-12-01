@@ -12,6 +12,8 @@ use rawlink::error::Error;
 use rawlink::packet::PacketHeader;
 use rawlink::session::{Session, SessionId};
 use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -318,6 +320,100 @@ fn max_streams_per_session_is_enforced() {
     );
     // The session must remain alive and usable after the rejection.
     assert!(client.is_alive());
+}
+
+#[test]
+fn abandoned_download_releases_stream_and_preserves_half_close() {
+    let (ca, cb) = TestCarrier::pair(false);
+    let cfg = Config {
+        max_streams_per_session: 1,
+        ..Default::default()
+    };
+    let client = Session::connect_pre_shared(ca, PSK, cfg.clone()).unwrap();
+    let sid = SessionId::from_u64(client.session_id());
+    let server = Session::accept_pre_shared(cb, sid, PSK, cfg).unwrap();
+    let timeout = Duration::from_secs(5);
+
+    let connect = || {
+        let client_stream = client.open_stream().unwrap();
+        client_stream.open_tcp(1, vec![127, 0, 0, 1], 8080).unwrap();
+        let (server_stream, _) = server.accept_open_tcp().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let app = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (client_socket, _) = listener.accept().unwrap();
+        let origin = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_socket, _) = listener.accept().unwrap();
+        app.set_read_timeout(Some(timeout)).unwrap();
+        origin.set_read_timeout(Some(timeout)).unwrap();
+        origin.set_write_timeout(Some(timeout)).unwrap();
+
+        let alive = client.alive_flag();
+        thread::spawn(move || {
+            rawlink::bridge::run(client_socket, Arc::new(client_stream), alive);
+        });
+        let alive = server.alive_flag();
+        thread::spawn(move || {
+            rawlink::bridge::run(server_socket, Arc::new(server_stream), alive);
+        });
+        (app, origin)
+    };
+
+    let (mut app, mut origin) = connect();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    thread::spawn(move || {
+        while origin.write_all(&[0x5a; 16384]).is_ok() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = closed_tx.send(());
+    });
+    let mut payload = [0; 16384];
+    app.read_exact(&mut payload).unwrap();
+    drop(app);
+    assert!(
+        wait_until(5000, || {
+            client.stats().streams_open == 0 && server.stats().streams_open == 0
+        }),
+        "the abandoned download still occupies a stream slot"
+    );
+    closed_rx
+        .recv_timeout(timeout)
+        .expect("the origin socket stayed open after cancellation");
+
+    // Reuse the same tunnel and slot. The origin waits for EOF before
+    // responding, so treating the client's half-close as a reset loses data.
+    let (mut app, mut origin) = connect();
+    app.write_all(b"request").unwrap();
+    app.shutdown(Shutdown::Write).unwrap();
+    let mut request = Vec::new();
+    origin.read_to_end(&mut request).unwrap();
+    assert_eq!(request, b"request");
+    origin.write_all(b"response").unwrap();
+    origin.shutdown(Shutdown::Write).unwrap();
+    let mut response = Vec::new();
+    app.read_to_end(&mut response).unwrap();
+    assert_eq!(response, b"response");
+    assert!(client.is_alive() && server.is_alive());
+}
+
+#[test]
+fn dropping_a_half_closed_stream_rejects_peer_writes() {
+    let (ca, cb) = TestCarrier::pair(false);
+    let client = Session::connect_pre_shared(ca, PSK, Config::default()).unwrap();
+    let sid = SessionId::from_u64(client.session_id());
+    let server = Session::accept_pre_shared(cb, sid, PSK, Config::default()).unwrap();
+    let client_stream = client.open_stream().unwrap();
+    client_stream.open_tcp(1, vec![127, 0, 0, 1], 8080).unwrap();
+    let (server_stream, _) = server.accept_open_tcp().unwrap();
+
+    client_stream.close().unwrap();
+    assert!(server_stream.read().unwrap().is_empty());
+    drop(client_stream);
+
+    assert!(wait_until(5000, || {
+        client.stats().streams_open == 0 && server.stats().streams_open == 0
+    }));
+    assert!(server_stream.write(b"no consumer").is_err());
+    assert!(client.is_alive() && server.is_alive());
 }
 
 #[test]
