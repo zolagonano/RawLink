@@ -1,5 +1,6 @@
 //! Carrier abstraction — sim, tcp. NO UDP fallback, NO custom-IP.
 use crate::error::Error;
+pub(crate) mod pacing;
 pub mod sim;
 pub mod tcp;
 pub use sim::{DelayPattern, LossPattern, SimAddr, SimCarrier, SimConfig};
@@ -15,6 +16,11 @@ pub trait Carrier: Send + Sync {
     fn send(&self, dst: Self::Address, packet: &[u8]) -> Result<(), Error>;
     fn recv(&self) -> Result<Option<CarrierPacket<Self::Address>>, Error>;
     fn mtu(&self) -> usize;
+    /// Sender-side packet budget. May be smaller than the receive MTU when
+    /// pacing; reducing it must not make valid large peer packets unreadable.
+    fn send_mtu(&self) -> usize {
+        self.mtu()
+    }
     fn local_addr(&self) -> Self::Address;
 
     /// Writer-idle tick: called by the session's WRITER thread whenever the

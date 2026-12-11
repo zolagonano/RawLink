@@ -1,12 +1,10 @@
-/// Protocol version nibble carried in the first header byte (0x3).
+/// Protocol version nibble carried in the first header byte (0x4).
 ///
-/// The censorship-hardening revision (breaking, clean cut): every packet header
-/// is XOR-masked on the wire (see `mask.rs`); PING/PONG frames carry random
-/// padding and the probe interval is jittered; server admission failure
-/// timing is uniform across input classes. A v3 speaker rejects a v2 peer
-/// at the version check and vice versa — old deployments must upgrade both
-/// ends together.
-pub const PROTOCOL_VERSION: u8 = 0x3;
+/// v4 adds mandatory per-stream receive credit on top of v3's header masking,
+/// padded/jittered keepalives, and uniform admission failure timing. Upgrade
+/// both ends together: older peers are rejected at the version check rather
+/// than silently overrunning a v4 receiver's bounded window.
+pub const PROTOCOL_VERSION: u8 = 0x4;
 pub const HEADER_LEN: usize = 17;
 pub const AEAD_TAG_LEN: usize = 16;
 pub const AEAD_KEY_LEN: usize = 32;

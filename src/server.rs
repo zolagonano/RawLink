@@ -359,6 +359,9 @@ impl<C: Carrier> Carrier for PreLoadedCarrier<C> {
     fn mtu(&self) -> usize {
         self.inner.mtu()
     }
+    fn send_mtu(&self) -> usize {
+        self.inner.send_mtu()
+    }
     fn local_addr(&self) -> Self::Address {
         self.addr.clone()
     }

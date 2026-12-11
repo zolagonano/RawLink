@@ -1,8 +1,8 @@
 //! Session — two cooperating threads, event-driven end to end.
 //!
 //! * **recv** (`rl-<sid>`): reads the carrier, decrypts, dispatches frames
-//!   to per-stream event channels, and enforces the carrier-recv
-//!   backpressure gate. It performs NO send-side work — which is what
+//!   to per-stream event channels. Per-stream credit bounds buffering without
+//!   pausing carrier reads. It performs NO socket writes — which is what
 //!   keeps a stalled peer from deadlocking the local receive path.
 //! * **sender** (`rl-send-<sid>`): owns ALL outgoing work — stream commands,
 //!   session commands, keepalive PINGs, dead-peer detection, packet
@@ -39,12 +39,10 @@ pub const MAX_FRAMES_PER_PACKET: usize = 1024;
 /// packet body fits, so this is wire-compatible with every peer.
 pub const MAX_DATA_FRAME: usize = 16384;
 
-// Bound queued receive events across the tunnel (plus one decoded packet).
-// Below the low watermark we let TCP drain again after applying backpressure.
-const PENDING_HIGH_WATERMARK: usize = 1024;
-const PENDING_LOW_WATERMARK: usize = 256;
-/// Give a full application channel time to drain before resetting its stream.
-const STREAM_RECV_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Initial, mandatory receive credit in each direction. Credit is replenished
+/// only as the application consumes bytes. A slow stream cannot stop carrier
+/// reads or consume more than this window of unread DATA.
+pub const STREAM_RECV_WINDOW: u64 = 4 << 20;
 
 /// How long `wait_for_open_tcp_response` blocks before giving up.
 const OPEN_TCP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -257,6 +255,7 @@ impl Stream {
         // Data buffered by wait_for_open_tcp_response has delivery priority:
         // it arrived BEFORE whatever is currently in rx_evt.
         if let Some(d) = self.pending_data.lock().unwrap().pop_front() {
+            self.consumed(d.len());
             return Ok(d);
         }
         let rx = self.rx_evt.lock().unwrap();
@@ -265,6 +264,7 @@ impl Stream {
                 Ok(StreamEvent::Data(d)) => {
                     self.rx_evt_depth
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    self.consumed(d.len());
                     return Ok(d);
                 }
                 Ok(StreamEvent::PeerFin) => {
@@ -288,6 +288,22 @@ impl Stream {
                     return Err(Error::Application("session closed".into()));
                 }
                 Err(_) => return Err(Error::Application("stream closed".into())),
+            }
+        }
+    }
+    fn consumed(&self, bytes: usize) {
+        if let Some(inner) = self.inner.upgrade() {
+            let mut g = inner.lock().unwrap();
+            let notify = if let Some(ds) = g.streams.get_mut(&self.stream_id) {
+                ds.recv_consumed += bytes as u64;
+                ds.recv_consumed.saturating_add(STREAM_RECV_WINDOW) - ds.recv_limit
+                    >= STREAM_RECV_WINDOW / 4
+            } else {
+                false
+            };
+            drop(g);
+            if notify {
+                self.waker.notify();
             }
         }
     }
@@ -440,6 +456,9 @@ struct DriverStream {
     /// on an ordered carrier any deviation is a duplicate/replay or an
     /// injection (the wire offset field was previously never validated).
     recv_next_offset: u64,
+    send_limit: u64,
+    recv_limit: u64,
+    recv_consumed: u64,
 }
 
 impl DriverStream {
@@ -465,7 +484,6 @@ impl Drop for DriverStream {
 }
 struct PendingEvents {
     events: VecDeque<(mpsc::SyncSender<StreamEvent>, StreamEvent, u64)>,
-    last_progress: Instant,
 }
 
 struct SessionInner {
@@ -477,6 +495,8 @@ struct SessionInner {
     recv_replay: ReplayWindow,
     config: Config,
     streams: HashMap<StreamId, DriverStream>,
+    /// Last DATA stream served; resume after it even across packet boundaries.
+    send_cursor: Option<StreamId>,
     /// (tx_cmd, rx_evt, rx_evt_depth) for streams opened by the peer
     /// but not yet accepted by the local application.
     unclaimed: HashMap<StreamId, UnclaimedStream>,
@@ -498,14 +518,10 @@ struct SessionInner {
     stats: SessionStats,
     shutdown_reason: ShutdownReason,
     /// Overflow queues preserve per-stream event order without blocking the
-    /// carrier reader on an application's bounded channel. A stalled stream
-    /// is explicitly reset before its queued events are discarded.
+    /// carrier reader. Unread DATA is bounded by per-stream receive credit.
     pending_events: HashMap<StreamId, PendingEvents>,
     /// Total events across all per-stream pending queues (watermark gauge).
     pending_total: usize,
-    /// While reads are paused for backpressure, a Pong in the socket buffer
-    /// is indistinguishable from an unanswered probe.
-    recv_paused_since: Option<Instant>,
     /// Per-stream dispatch sequence for Data events. Powers the delivery-
     /// order canary: on an ordered carrier a stream's DATA must be handed
     /// to the application strictly in wire order; a decreasing sequence is
@@ -581,7 +597,8 @@ pub struct SessionMetrics {
     /// Pending events waiting for rx_evt space (overflow from rx_evt).
     /// Non-zero = application is slow to read, backpressure is active.
     pub pending_events_depth: u64,
-    /// Pending events capacity.
+    /// Legacy tunnel-wide pending-event threshold. Zero in v4: buffering is
+    /// bounded by per-stream byte credit instead of a global event gate.
     pub pending_events_soft_limit: u64,
 }
 pub struct Session {
@@ -660,6 +677,7 @@ impl Session {
             recv_replay: ReplayWindow::new(),
             config,
             streams: HashMap::new(),
+            send_cursor: None,
             unclaimed: HashMap::new(),
             open_tcp_tx,
             next_pn: if preamble && role == Role::Client {
@@ -682,7 +700,6 @@ impl Session {
             shutdown_reason: ShutdownReason::None,
             pending_events: HashMap::new(),
             pending_total: 0,
-            recv_paused_since: None,
             data_seq: HashMap::new(),
             last_data_delivered: HashMap::new(),
             outgoing_added: false,
@@ -856,7 +873,7 @@ impl Session {
             streams_at_send_cap,
             streams_at_rx_evt_cap,
             pending_events_depth: g.pending_total as u64,
-            pending_events_soft_limit: PENDING_HIGH_WATERMARK as u64,
+            pending_events_soft_limit: 0, // No tunnel-wide receive gate in v4.
         }
     }
     pub fn shutdown_reason(&self) -> ShutdownReason {
@@ -936,15 +953,10 @@ fn recv_loop<C: Carrier>(
         if !alive.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let should_read = {
-            let mut g = inner.lock().unwrap();
-            poll_receive_backpressure(&mut g)
-        };
-        // Gate-driven max_reads:
-        //   * Open: read up to 1000 packets per iteration (drains the kernel buffer).
-        //   * Closed: read ZERO packets — let the kernel buffer fill,
-        //     TCP flow control backpressures the peer. NO data loss.
-        let max_reads = if should_read { 1000 } else { 0 };
+        try_deliver_pending(&mut inner.lock().unwrap());
+        // Always read control traffic and other streams. DATA memory is bounded
+        // by per-stream credit, not by pausing this shared TCP connection.
+        let max_reads = 64;
         let mut read_count = 0u32;
         loop {
             if read_count >= max_reads {
@@ -953,16 +965,7 @@ fn recv_loop<C: Carrier>(
             read_count += 1;
             match carrier.recv() {
                 Ok(Some((_, bytes))) => match handle_packet(&inner, &bytes) {
-                    Ok(_) => {
-                        let now_len = {
-                            let g = inner.lock().unwrap();
-                            g.pending_total
-                        };
-                        if now_len >= PENDING_HIGH_WATERMARK && should_read {
-                            break;
-                        }
-                        continue;
-                    }
+                    Ok(_) => continue,
                     Err(e) => {
                         log::warn!("handle_packet: {e}");
                         continue;
@@ -991,15 +994,7 @@ fn recv_loop<C: Carrier>(
             };
             waker.notify();
         }
-        // Sleep strategy: when the carrier-recv gate is CLOSED (pending
-        // above LOW watermark), use a SHORT SLEEP to yield CPU while
-        // waiting for the consumer to drain. thread::yield_now() is
-        // NOT enough — it returns immediately when there are no other
-        // runnable threads, causing a busy-loop that burns 100% CPU
-        // when the gate stays closed for a long time.
-        if !should_read {
-            thread::sleep(Duration::from_millis(1));
-        } else if read_count > 0 {
+        if read_count > 1 {
             // Busy reading — go straight back to recv(); the carrier's
             // read blocks in the syscall until data arrives or its
             // timeout expires, so no further yield is needed.
@@ -1039,7 +1034,7 @@ fn sender_loop<C: Carrier>(
     alive: Arc<std::sync::atomic::AtomicBool>,
     waker: Arc<SendWaker>,
 ) {
-    let carrier_mtu = carrier.mtu();
+    let carrier_mtu = carrier.send_mtu();
     let mode = {
         let g = inner.lock().unwrap();
         g.config.mode
@@ -1084,8 +1079,7 @@ fn sender_loop<C: Carrier>(
             let mut g = inner.lock().unwrap();
             let now = Instant::now();
             let since_recv = now.duration_since(g.last_recv);
-            if g.recv_paused_since.is_none()
-                && let Some(first_ping) = g.first_unanswered_ping
+            if let Some(first_ping) = g.first_unanswered_ping
                 && now.duration_since(first_ping) >= PONG_TIMEOUT
             {
                 log::warn!(
@@ -1274,9 +1268,19 @@ fn build_body_locked(
         // order: the remainder of a split chunk is pushed back to the
         // FRONT of that stream's send_buf.
         let mut total_sent_delta: u64 = 0;
+        let mut stream_ids: Vec<_> = g.streams.keys().copied().collect();
+        stream_ids.sort_unstable_by_key(|sid| sid.0);
+        if let Some(cursor) = g.send_cursor {
+            let start = stream_ids.partition_point(|sid| sid.0 <= cursor.0);
+            let len = stream_ids.len();
+            if len > 0 {
+                stream_ids.rotate_left(start % len);
+            }
+        }
         'pull: while frames.len() < max_frames {
             let mut progressed = false;
-            for (sid, ds) in g.streams.iter_mut() {
+            for sid in &stream_ids {
+                let ds = g.streams.get_mut(sid).unwrap();
                 if frames.len() >= max_frames {
                     break;
                 }
@@ -1284,13 +1288,20 @@ fn build_body_locked(
                 // this loop. (Computing `available` once per round served
                 // MULTIPLE streams with a stale value — four 16KB chunks
                 // packed into one packet and blew past the carrier MTU.)
-                let available = max_body.saturating_sub(body.len() + 15).min(MAX_DATA_FRAME); // 15 = DATA frame overhead
-                if available == 0 {
+                let packet_space = max_body.saturating_sub(body.len() + 15);
+                if packet_space == 0 {
                     break 'pull;
                 }
                 let Some(&(offset, _)) = ds.send_buf.front() else {
                     continue;
                 };
+                let available = packet_space
+                    .min(MAX_DATA_FRAME)
+                    .min(ds.send_limit.saturating_sub(offset).min(usize::MAX as u64) as usize);
+                if available == 0 {
+                    continue;
+                }
+                g.send_cursor = Some(*sid);
                 let dlen = ds.send_buf.front().unwrap().1.len();
                 if dlen <= available {
                     let (_, data) = ds.send_buf.pop_front().unwrap();
@@ -1323,7 +1334,9 @@ fn build_body_locked(
                     });
                     f.encode_into(&mut body);
                     frames.push(f);
-                    break 'pull; // body is now exactly full
+                    // A frame-size or credit split need not fill the packet.
+                    // Continue with the next stream, then another fair round.
+                    progressed = true;
                 }
             }
             if !progressed {
@@ -1414,6 +1427,9 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
             data_bytes_dispatched: 0,
             rx_evt_depth: Arc::clone(&rx_evt_depth),
             recv_next_offset: 0,
+            send_limit: STREAM_RECV_WINDOW,
+            recv_limit: STREAM_RECV_WINDOW,
+            recv_consumed: 0,
         },
     );
     g.outgoing
@@ -1427,7 +1443,16 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
     let mut g = inner.lock().unwrap();
     let send_window = g.config.windows.stream_send_window;
     let mut all_cmds: Vec<(StreamId, StreamCommand)> = Vec::new();
+    let mut credit_updates = Vec::new();
     for (sid, ds) in g.streams.iter_mut() {
+        let limit = ds.recv_consumed.saturating_add(STREAM_RECV_WINDOW);
+        if limit - ds.recv_limit >= STREAM_RECV_WINDOW / 4 {
+            ds.recv_limit = limit;
+            credit_updates.push(Frame::MaxStreamData(MaxStreamDataFrame {
+                stream_id: sid.0,
+                limit,
+            }));
+        }
         let mut bytes = ds.send_buf_bytes;
         // Count writes gathered in this pass too; a writer may refill the
         // channel while we're draining it.
@@ -1449,6 +1474,7 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
             }
         }
     }
+    g.outgoing.extend(credit_updates);
     for (sid, cmd) in all_cmds {
         let Some(ds) = g.streams.get_mut(&sid) else {
             continue;
@@ -1595,73 +1621,19 @@ fn handle_packet(inner: &Arc<Mutex<SessionInner>>, bytes: &[u8]) -> Result<bool,
     // Drain pending events BEFORE processing new frames — events queued
     // earlier get priority.
     try_deliver_pending(&mut g);
-    // Process the entire packet. The receive gate limits buffering
-    // before reading another packet, not halfway through this one.
+    // Process the entire packet; each stream enforces its own byte credit.
     let mut all_delivered = true;
     for frame in frames {
         dispatch_frame(&mut g, frame, &mut all_delivered)?;
     }
+    // Credit updates and PONGs must wake the sender immediately, not after
+    // an entire receive batch (which may be busy with a large download).
+    let waker = std::mem::take(&mut g.outgoing_added).then(|| Arc::clone(&g.waker));
+    drop(g);
+    if let Some(waker) = waker {
+        waker.notify();
+    }
     Ok(all_delivered)
-}
-
-/// Retry delivery and reset the largest stalled queue if it threatens to
-/// block the tunnel. Small queues only qualify when the combined backlog
-/// has paused carrier reads.
-fn poll_receive_backpressure(g: &mut SessionInner) -> bool {
-    let progressed = try_deliver_pending(g);
-    if g.pending_total < PENDING_LOW_WATERMARK && g.recv_paused_since.is_none() {
-        return true;
-    }
-
-    let now = Instant::now();
-    let under_pressure = g.recv_paused_since.is_some() || g.pending_total >= PENDING_HIGH_WATERMARK;
-    let stalled = g
-        .pending_events
-        .iter()
-        .filter(|(_, queue)| {
-            (under_pressure || queue.events.len() >= PENDING_LOW_WATERMARK)
-                && now.duration_since(queue.last_progress) >= STREAM_RECV_STALL_TIMEOUT
-        })
-        .max_by_key(|(_, queue)| queue.events.len());
-    if g.pending_total >= PENDING_LOW_WATERMARK
-        && let Some((&sid, queue)) = stalled
-    {
-        log::warn!(
-            "session={} resetting stalled stream {sid:?}: {} pending events, no delivery for {:?} (tunnel pending_events={})",
-            g.session_id.as_u64(),
-            queue.events.len(),
-            now.duration_since(queue.last_progress),
-            g.pending_total,
-        );
-        reset_stream(g, sid, 0);
-        g.waker.notify();
-    }
-
-    if g.pending_total >= PENDING_HIGH_WATERMARK {
-        if g.recv_paused_since.is_none() {
-            g.recv_paused_since = Some(now);
-            log::debug!(
-                "session={} paused carrier reads: pending_events={} pending_streams={}",
-                g.session_id.as_u64(),
-                g.pending_total,
-                g.pending_events.len(),
-            );
-        }
-    } else if (g.pending_total <= PENDING_LOW_WATERMARK || progressed)
-        && let Some(paused_since) = g.recv_paused_since.take()
-    {
-        // Probes sent while we weren't reading cannot distinguish a dead
-        // peer from local backpressure. Start with a fresh response window.
-        g.first_unanswered_ping = None;
-        log::debug!(
-            "session={} resumed carrier reads after {:?}: pending_events={} pending_streams={}",
-            g.session_id.as_u64(),
-            now.duration_since(paused_since),
-            g.pending_total,
-            g.pending_events.len(),
-        );
-    }
-    g.recv_paused_since.is_none()
 }
 
 /// Try to deliver pending events to rx_evt channels. Called while already
@@ -1677,7 +1649,6 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
     let mut delivered_any = false;
     let sids: Vec<StreamId> = g.pending_events.keys().copied().collect();
     for sid in sids {
-        let mut progressed = false;
         loop {
             // Pop with a short borrow, then act — the borrow must not span
             // check_order (which mutates other SessionInner fields).
@@ -1688,7 +1659,6 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
             let Some((tx, evt, seq)) = front else { break };
             match tx.try_send(evt) {
                 Ok(()) => {
-                    progressed = true;
                     delivered_any = true;
                     g.pending_total -= 1;
                     if seq > 0 {
@@ -1700,9 +1670,6 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
                     // this stream's queue (strict FIFO) and move on.
                     if let Some(q) = g.pending_events.get_mut(&sid) {
                         q.events.push_front((tx, evt, seq));
-                        if progressed {
-                            q.last_progress = Instant::now();
-                        }
                     }
                     break;
                 }
@@ -1739,6 +1706,21 @@ fn deliver_event(
         0
     };
     if let Some(q) = g.pending_events.get_mut(&sid) {
+        // Bound event metadata too: tiny DATA writes must not turn one byte
+        // of receive credit into one heap-allocated pending event each.
+        if let StreamEvent::Data(data) = &evt
+            && let Some((_, StreamEvent::Data(tail), tail_seq)) = q.events.back_mut()
+            && tail.len() + data.len() <= MAX_DATA_FRAME
+        {
+            tail.extend_from_slice(data);
+            *tail_seq = seq;
+            if let Some(ds) = g.streams.get(&sid) {
+                ds.rx_evt_depth
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            *all_delivered = false;
+            return;
+        }
         q.events.push_back((tx, evt, seq));
         g.pending_total += 1;
         *all_delivered = false;
@@ -1755,7 +1737,6 @@ fn deliver_event(
                 .entry(sid)
                 .or_insert_with(|| PendingEvents {
                     events: VecDeque::new(),
-                    last_progress: Instant::now(),
                 })
                 .events
                 .push_back((tx, evt, seq));
@@ -1806,10 +1787,25 @@ fn dispatch_frame(
     all_delivered: &mut bool,
 ) -> Result<(), Error> {
     match frame {
+        Frame::MaxStreamData(update) => {
+            if let Some(ds) = g.streams.get_mut(&StreamId(update.stream_id)) {
+                // Absolute credit is monotonic; duplicate/stale updates cannot
+                // shrink a window or grant the same bytes twice.
+                ds.send_limit = ds.send_limit.max(update.limit);
+                g.outgoing_added = true; // Wake sender blocked on stream credit.
+            }
+        }
         Frame::Data(d) => {
             let sid = StreamId(d.stream_id);
             if let Some(ds) = g.streams.get_mut(&sid) {
-                if d.payload.is_empty() {
+                if ds.fin_recv
+                    || d.offset
+                        .checked_add(d.payload.len() as u64)
+                        .is_none_or(|end| end > ds.recv_limit)
+                {
+                    log::warn!("DATA violates receive credit or follows FIN sid={sid:?}");
+                    reset_stream(g, sid, 2);
+                } else if d.payload.is_empty() {
                     // Crafted/empty DATA: an empty payload would be
                     // indistinguishable from PeerFin by Stream::read — drop it.
                     log::debug!("empty DATA dropped sid={sid:?}");
@@ -1889,6 +1885,9 @@ fn dispatch_frame(
                         data_bytes_dispatched: 0,
                         rx_evt_depth: Arc::clone(&rx_evt_depth),
                         recv_next_offset: 0,
+                        send_limit: STREAM_RECV_WINDOW,
+                        recv_limit: STREAM_RECV_WINDOW,
+                        recv_consumed: 0,
                     },
                 );
                 g.unclaimed.insert(sid, (tx_cmd, rx_evt, rx_evt_depth));
@@ -1897,7 +1896,9 @@ fn dispatch_frame(
         }
         Frame::CloseStream(c) => {
             let sid = StreamId(c.stream_id);
-            if let Some(ds) = g.streams.get_mut(&sid) {
+            if let Some(ds) = g.streams.get_mut(&sid)
+                && !ds.fin_recv
+            {
                 ds.fin_recv = true;
                 ds.rx_evt_depth
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2010,5 +2011,181 @@ pub fn verify_psk(first_packet: &[u8], psk: [u8; 32]) -> Result<SessionId, Error
     ) {
         Ok(_) => Ok(session_id),
         Err(_) => Err(Error::Auth("RawLink authentication failed".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carrier::sim::SimCarrier;
+    use crate::config::TransportMode;
+
+    fn session() -> Session {
+        Session::connect_pre_shared(SimCarrier::clean(), [0x42; 32], Config::default()).unwrap()
+    }
+
+    fn queue_data(g: &mut SessionInner, sid: StreamId, len: usize) {
+        let ds = g.streams.get_mut(&sid).unwrap();
+        ds.send_buf.push_back((0, vec![0x5a; len]));
+        ds.send_buf_bytes = len as u64;
+        ds.next_offset = len as u64;
+    }
+
+    #[test]
+    fn packet_fill_and_round_robin_continue_across_packets() {
+        let session = session();
+        let streams: Vec<_> = (0..8).map(|_| session.open_stream().unwrap()).collect();
+        let mut g = session.inner.lock().unwrap();
+        g.outgoing.clear();
+        for stream in &streams {
+            queue_data(&mut g, stream.stream_id, 65536);
+        }
+        let mut served = Vec::new();
+        for _ in 0..2 {
+            let packet = build_body_locked(&mut g, 65535, TransportMode::Balanced)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                packet.body.len(),
+                65535 - HEADER_LEN - crate::config::AEAD_TAG_LEN
+            );
+            let (frames, _) = Frame::parse_many(&packet.body, MAX_FRAMES_PER_PACKET).unwrap();
+            for frame in frames {
+                if let Frame::Data(d) = frame {
+                    assert!(d.payload.len() <= MAX_DATA_FRAME);
+                    assert_eq!(
+                        d.offset, 0,
+                        "stream served twice before all streams got a turn"
+                    );
+                    served.push(d.stream_id);
+                }
+            }
+        }
+        served.sort_unstable();
+        assert_eq!(
+            served,
+            streams.iter().map(|s| s.stream_id.0).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn absolute_credit_limits_data_and_stale_updates_do_not_shrink_it() {
+        let session = session();
+        let stream = session.open_stream().unwrap();
+        let sid = stream.stream_id;
+        let mut g = session.inner.lock().unwrap();
+        g.outgoing.clear();
+        queue_data(&mut g, sid, 64);
+        g.streams.get_mut(&sid).unwrap().send_limit = 17;
+        let packet = build_body_locked(&mut g, 65535, TransportMode::Balanced)
+            .unwrap()
+            .unwrap();
+        let (frames, _) = Frame::parse_many(&packet.body, MAX_FRAMES_PER_PACKET).unwrap();
+        assert!(matches!(&frames[..], [Frame::Data(d)] if d.offset == 0 && d.payload.len() == 17));
+        assert!(
+            build_body_locked(&mut g, 65535, TransportMode::Balanced)
+                .unwrap()
+                .is_none()
+        );
+        for limit in [32, 32, 20] {
+            dispatch_frame(
+                &mut g,
+                Frame::MaxStreamData(MaxStreamDataFrame {
+                    stream_id: sid.0,
+                    limit,
+                }),
+                &mut true,
+            )
+            .unwrap();
+        }
+        let packet = build_body_locked(&mut g, 65535, TransportMode::Balanced)
+            .unwrap()
+            .unwrap();
+        let (frames, _) = Frame::parse_many(&packet.body, MAX_FRAMES_PER_PACKET).unwrap();
+        assert!(matches!(&frames[..], [Frame::Data(d)] if d.offset == 17 && d.payload.len() == 15));
+    }
+
+    #[test]
+    fn data_exceeding_receive_credit_resets_only_offending_stream() {
+        let session = session();
+        let stream = session.open_stream().unwrap();
+        let sibling = session.open_stream().unwrap();
+        let mut g = session.inner.lock().unwrap();
+        g.streams.get_mut(&stream.stream_id).unwrap().recv_limit = 3;
+        dispatch_frame(
+            &mut g,
+            Frame::Data(DataFrame {
+                stream_id: stream.stream_id.0,
+                offset: 0,
+                payload: vec![0; 4],
+            }),
+            &mut true,
+        )
+        .unwrap();
+        assert!(!g.streams.contains_key(&stream.stream_id));
+        assert!(g.streams.contains_key(&sibling.stream_id));
+    }
+
+    #[test]
+    fn tiny_pending_data_is_coalesced_and_accounted() {
+        let session = session();
+        let stream = session.open_stream().unwrap();
+        let sid = stream.stream_id;
+        {
+            let mut g = session.inner.lock().unwrap();
+            for offset in 0..4096 {
+                dispatch_frame(
+                    &mut g,
+                    Frame::Data(DataFrame {
+                        stream_id: sid.0,
+                        offset,
+                        payload: vec![(offset % 251) as u8],
+                    }),
+                    &mut true,
+                )
+                .unwrap();
+            }
+            assert_eq!(g.pending_total, 1);
+            assert_eq!(
+                g.streams[&sid]
+                    .rx_evt_depth
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                17
+            );
+        }
+        let mut got = Vec::new();
+        while got.len() < 4096 {
+            try_deliver_pending(&mut session.inner.lock().unwrap());
+            got.extend(stream.read().unwrap());
+        }
+        assert_eq!(got, (0..4096).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        assert_eq!(
+            stream
+                .rx_evt_depth
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn credit_frame_round_trip_and_length_validation() {
+        let frame = Frame::MaxStreamData(MaxStreamDataFrame {
+            stream_id: 123,
+            limit: u64::MAX,
+        });
+        let encoded = frame.encode();
+        assert_eq!(encoded.len(), frame.encoded_len());
+        assert_eq!(Frame::parse(&encoded).unwrap(), (frame, encoded.len()));
+        assert!(Frame::parse(&[2, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn pre_flow_control_protocol_versions_are_rejected() {
+        let mut header = PacketHeader::new(1, 1, false).to_bytes();
+        assert!(PacketHeader::parse(&header).is_ok());
+        for version in 0..4 {
+            header[0] = version << 4;
+            assert!(PacketHeader::parse(&header).is_err());
+        }
     }
 }
