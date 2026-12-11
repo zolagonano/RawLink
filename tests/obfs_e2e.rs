@@ -89,6 +89,110 @@ fn bind(use_obfs: bool) -> (TcpListenerCarrier, std::net::SocketAddr) {
 }
 
 #[test]
+fn slow_download_preserves_sibling_and_resumes_in_all_wire_modes() {
+    use rawlink::ObfsMode;
+    use rawlink::session::{MAX_DATA_FRAME, STREAM_RECV_WINDOW};
+    use std::sync::Arc;
+
+    for mode in [
+        None,
+        Some(ObfsMode::Rand(obfs_cfg())),
+        Some(ObfsMode::Ssh(Default::default())),
+    ] {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let listener = match &mode {
+            Some(mode) => TcpListenerCarrier::bind_obfs(addr, &PSK, mode),
+            None => TcpListenerCarrier::bind(addr, &PSK),
+        }
+        .unwrap();
+        let addr = listener.local_addr();
+        let sid = SessionId::generate();
+        let server_sid = sid.clone();
+        let accept = thread::spawn(move || {
+            Session::accept_pre_shared(
+                listener.accept().unwrap(),
+                server_sid,
+                PSK,
+                Config::default(),
+            )
+            .unwrap()
+        });
+        let carrier = match &mode {
+            Some(mode) => TcpCarrier::connect_obfs(addr, &PSK, sid.as_bytes(), mode),
+            None => TcpCarrier::connect(addr, &PSK, sid.as_bytes()),
+        }
+        .unwrap();
+        let client =
+            Session::connect_pre_shared_with_sid(carrier, PSK, Config::default(), sid).unwrap();
+        let server = Arc::new(accept.join().unwrap());
+        let slow = client.open_stream().unwrap();
+        slow.open_tcp(1, vec![127, 0, 0, 1], 80).unwrap();
+        let (source, _) = server.accept_open_tcp().unwrap();
+        let producer = thread::spawn(move || {
+            for _ in 0..(2 * STREAM_RECV_WINDOW as usize / MAX_DATA_FRAME) {
+                source.write(&vec![0xa5; MAX_DATA_FRAME]).unwrap();
+            }
+            source.close().unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.stats().bytes_recv < STREAM_RECV_WINDOW {
+            assert!(
+                Instant::now() < deadline,
+                "download did not fill window: {mode:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            client.stats().bytes_recv < STREAM_RECV_WINDOW + 128 * 1024,
+            "unread DATA exceeded credit: {mode:?}"
+        );
+
+        let sibling = client.open_stream().unwrap();
+        sibling.open_tcp(1, vec![127, 0, 0, 1], 81).unwrap();
+        let server_worker = Arc::clone(&server);
+        let echo = thread::spawn(move || {
+            let (stream, _) = server_worker.accept_open_tcp().unwrap();
+            stream.send_open_tcp_response(0, "").unwrap();
+            assert_eq!(stream.read().unwrap(), b"ping");
+            stream.write(b"pong").unwrap();
+        });
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            assert_eq!(sibling.wait_for_open_tcp_response().unwrap().status, 0);
+            sibling.write(b"ping").unwrap();
+            tx.send(sibling.read().unwrap()).unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("sibling blocked by download"),
+            b"pong"
+        );
+        echo.join().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut total = 0;
+            loop {
+                let data = slow.read().unwrap();
+                if data.is_empty() {
+                    break;
+                }
+                assert!(data.iter().all(|&b| b == 0xa5));
+                total += data.len();
+            }
+            tx.send(total).unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            2 * STREAM_RECV_WINDOW as usize
+        );
+        producer.join().unwrap();
+        assert!(client.is_alive() && server.is_alive());
+    }
+}
+
+#[test]
 fn obfs_session_e2e_echo_4mb() {
     init_log();
     let (listener, addr) = bind(true);

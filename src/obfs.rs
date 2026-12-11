@@ -344,6 +344,7 @@ pub(crate) fn build_halves(
         XChaCha20::new(ChachaKey::from_slice(&k.key), XNonce::from_slice(&k.nonce))
     };
     let write = ObfWriteHalf {
+        pacer: None,
         stream: stream.try_clone().map_err(io_err("clone wr"))?,
         cipher: mk_cipher(my),
         pending: Vec::with_capacity(COALESCE_FLUSH_BYTES + 4096),
@@ -415,6 +416,7 @@ const TARGET_WINDOW_MS: f64 = 1.0;
 ///   final ConnectionClose packet) still reaches the wire at teardown.
 pub struct ObfWriteHalf {
     stream: TcpStream,
+    pacer: Option<std::sync::Arc<crate::carrier::pacing::UploadPacer>>,
     cipher: XChaCha20,
     /// Obfuscated frames awaiting one `write_all`.
     pending: Vec<u8>,
@@ -432,6 +434,12 @@ pub struct ObfWriteHalf {
 }
 
 impl ObfWriteHalf {
+    pub(crate) fn set_upload_pacer(
+        &mut self,
+        pacer: Option<std::sync::Arc<crate::carrier::pacing::UploadPacer>>,
+    ) {
+        self.pacer = pacer;
+    }
     /// Write one obfuscated frame whose payload is `hdr || rest` (used by
     /// the v3 header-mask carrier integration: the 17-byte packet header is
     /// masked before framing, the rest rides along untouched).
@@ -514,7 +522,10 @@ impl ObfWriteHalf {
             };
         }
         self.last_flush = now;
-        let res = self.stream.write_all(&self.pending);
+        let res = match &self.pacer {
+            Some(pacer) => pacer.write_all(&mut self.stream, &self.pending, None),
+            None => self.stream.write_all(&self.pending),
+        };
         self.pending.clear();
         self.last_send = Instant::now();
         res
@@ -617,7 +628,18 @@ impl Drop for ObfWriteHalf {
             let _ = self
                 .stream
                 .set_write_timeout(Some(Duration::from_millis(200)));
-            let _ = self.stream.write_all(&self.pending);
+            match &self.pacer {
+                Some(pacer) => {
+                    let _ = pacer.write_all(
+                        &mut self.stream,
+                        &self.pending,
+                        Some(Instant::now() + Duration::from_millis(200)),
+                    );
+                }
+                None => {
+                    let _ = self.stream.write_all(&self.pending);
+                }
+            }
         }
     }
 }
@@ -1142,6 +1164,12 @@ mod tests {
             cw.write_frame(&[i as u8; 100]).unwrap();
         }
         cw.flush_pending().unwrap();
+        // TCP may return a short read even after the writer has flushed.
+        // This test is about draining already-buffered frames, so preload
+        // the exact wire flight rather than assuming one socket read gets it.
+        let mut wire = vec![0u8; 50 * (FRAME_HDR_LEN + 100)];
+        sr.stream.read_exact(&mut wire).unwrap();
+        sr.wire.extend_from_slice(&wire);
         let mut buf = [0u8; 65536];
         let n = sr.read(&mut buf).unwrap();
         assert_eq!(

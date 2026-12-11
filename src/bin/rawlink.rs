@@ -12,6 +12,7 @@ use rawlink::carrier::TcpListenerCarrier;
 use rawlink::client::{TunnelConfig, TunnelManager};
 use rawlink::config::Config;
 use std::net::{SocketAddr, TcpListener};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,6 +61,10 @@ struct ClientArgs {
     /// 1 = single tunnel.
     #[arg(long, default_value_t = 4)]
     max_tunnels: usize,
+    /// Aggregate upload pacing across all tunnels, in bytes/s. Examples:
+    /// 50000, 50K, 50KiB, 1M. Default off. Start below your usable uplink.
+    #[arg(long, default_value = "off")]
+    upload_rate: String,
     /// Obfuscation layer (MUST match the server). Values:
     ///   rand — high-entropy masking (wire looks like uniform random)
     ///   ssh  — OpenSSH mimicry (looks like an ordinary ssh session)
@@ -168,6 +173,68 @@ fn parse_mode(s: &str) -> rawlink::config::TransportMode {
         "low-latency" | "lowlatency" => rawlink::config::TransportMode::LowLatency,
         "throughput" => rawlink::config::TransportMode::Throughput,
         _ => rawlink::config::TransportMode::Balanced,
+    }
+}
+
+fn parse_upload_rate(value: &str) -> Result<Option<NonZeroU64>, String> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == "off" {
+        return Ok(None);
+    }
+    let (number, multiplier) = [
+        ("kib", 1024u64),
+        ("mib", 1024 * 1024),
+        ("kb", 1000),
+        ("mb", 1_000_000),
+        ("k", 1000),
+        ("m", 1_000_000),
+    ]
+    .into_iter()
+    .find_map(|(suffix, multiplier)| {
+        value
+            .strip_suffix(suffix)
+            .map(|number| (number, multiplier))
+    })
+    .unwrap_or((&value, 1));
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(multiplier))
+        .and_then(NonZeroU64::new)
+        .map(Some)
+        .ok_or_else(|| {
+            "--upload-rate must be off or a positive bytes/s rate (e.g. 50000, 50K, 50KiB)".into()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_rate_units_and_validation() {
+        assert_eq!(parse_upload_rate("off").unwrap(), None);
+        for (value, expected) in [
+            ("50000", 50_000),
+            ("50K", 50_000),
+            ("50KB", 50_000),
+            ("50KiB", 51_200),
+            ("1M", 1_000_000),
+            ("1MiB", 1_048_576),
+        ] {
+            assert_eq!(parse_upload_rate(value).unwrap().unwrap().get(), expected);
+        }
+        for value in [
+            "0",
+            "0K",
+            "-1",
+            "",
+            "50Mbps",
+            "1.5M",
+            "18446744073709551615M",
+        ] {
+            assert!(parse_upload_rate(value).is_err(), "accepted {value:?}");
+        }
     }
 }
 
@@ -340,6 +407,13 @@ fn run_server(args: ServerArgs) -> i32 {
 // ---------------------------------------------------------------------------
 
 fn run_client(args: ClientArgs) -> i32 {
+    let upload_rate = match parse_upload_rate(&args.upload_rate) {
+        Ok(rate) => rate,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let psk = parse_psk(&args.psk);
     let config = build_config(&args.mode, args.max_streams);
     let obfs = match build_obfs_mode(
@@ -374,8 +448,14 @@ fn run_client(args: ClientArgs) -> i32 {
         session: config,
         obfs,
         max_tunnels: args.max_tunnels.max(1),
+        upload_rate,
         ..Default::default()
     });
+    if let Some(rate) = upload_rate {
+        log::info!(
+            "upload pacing: {rate} bytes/s shared across all tunnels (post-handshake wire bytes)"
+        );
+    }
     log::info!(
         "tunnel set: max {} tunnel(s) x {} streams each (auto scale-out)",
         args.max_tunnels.max(1),

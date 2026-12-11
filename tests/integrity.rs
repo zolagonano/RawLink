@@ -418,7 +418,7 @@ fn dropping_a_half_closed_stream_rejects_peer_writes() {
 }
 
 #[test]
-fn stalled_reader_releases_backpressure_for_other_streams() {
+fn stalled_reader_is_bounded_and_resumes_without_blocking_other_streams() {
     let (ca, cb) = TestCarrier::pair(false);
     let client = Session::connect_pre_shared(ca, PSK, Config::default()).unwrap();
     let sid = SessionId::from_u64(client.session_id());
@@ -436,14 +436,24 @@ fn stalled_reader_releases_backpressure_for_other_streams() {
                 break;
             }
         }
+        writer.close().unwrap();
     });
 
-    // Keep the first stream alive without reading until it backs up the
-    // entire carrier. A second request must still complete on this session.
+    // An unread stream runs out of its own credit, not the tunnel's ability
+    // to read. Keep it blocked past the old three-second reset deadline.
     assert!(wait_until(5000, || {
-        let metrics = client.metrics();
-        metrics.pending_events_depth >= metrics.pending_events_soft_limit
+        client.stats().bytes_recv >= rawlink::session::STREAM_RECV_WINDOW
     }));
+    let before = client.stats().bytes_recv;
+    thread::sleep(Duration::from_millis(3300));
+    assert!(
+        client.stats().bytes_recv - before < 4096,
+        "unread DATA exceeded credit"
+    );
+    assert_eq!(client.stats().streams_open, 1, "slow stream was reset");
+    // The reverse direction of the SAME stream remains usable too.
+    stalled.write(b"reverse direction").unwrap();
+    assert_eq!(producer.read().unwrap(), b"reverse direction");
     let sibling = client.open_stream().unwrap();
     sibling.open_tcp(1, vec![127, 0, 0, 1], 8081).unwrap();
     let server_worker = Arc::clone(&server);
@@ -463,12 +473,29 @@ fn stalled_reader_releases_backpressure_for_other_streams() {
         let _ = tx.send(sibling.read().unwrap());
     });
     assert_eq!(
-        rx.recv_timeout(Duration::from_secs(8))
+        rx.recv_timeout(Duration::from_secs(1))
             .expect("sibling stream stalled"),
         b"world"
     );
-    assert!(producer.write(b"stream was reset").is_err());
-    assert!(stalled.write(b"stream was reset").is_err());
+    // Consuming bytes replenishes credit. All previously queued bytes and FIN
+    // must arrive intact, without reconnecting or discarding the slow stream.
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut total = 0;
+        loop {
+            let data = stalled.read().unwrap();
+            if data.is_empty() {
+                break;
+            }
+            assert!(data.iter().all(|&b| b == 0x5a));
+            total += data.len();
+        }
+        done_tx.send(total).unwrap();
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        1280 * rawlink::session::MAX_DATA_FRAME
+    );
     assert!(client.is_alive() && server.is_alive());
 }
 

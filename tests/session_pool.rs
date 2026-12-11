@@ -326,6 +326,7 @@ fn manager_reconnects_after_server_restart() {
         session: Config::default(),
         obfs: None,
         max_tunnels: 1,
+        upload_rate: None,
         min_backoff: Duration::from_millis(200),
         max_backoff: Duration::from_millis(800),
         backoff_reset_after: Duration::from_millis(500),

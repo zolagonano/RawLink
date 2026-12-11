@@ -23,6 +23,7 @@
 //! is the only writer of the tunnel list. Dials happen outside the state
 //! lock (a connect can block up to 10 s). The manager stops when the last
 //! `TunnelManager` handle is dropped.
+use crate::carrier::pacing::UploadPacer;
 use crate::carrier::tcp::TcpCarrier;
 use crate::config::Config;
 use crate::error::Error;
@@ -30,6 +31,7 @@ use crate::obfs::ObfsMode;
 use crate::session::{Session, Stream};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -91,6 +93,9 @@ pub struct TunnelConfig {
     pub obfs: Option<ObfsMode>,
     /// Maximum parallel tunnels to the server. 1 disables scale-out entirely.
     pub max_tunnels: usize,
+    /// Aggregate post-handshake TCP payload bytes/second across all tunnels.
+    /// None leaves the existing unrestricted write path unchanged.
+    pub upload_rate: Option<NonZeroU64>,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
     /// A session that lived at least this long resets the backoff to minimum.
@@ -111,6 +116,7 @@ impl Default for TunnelConfig {
             backoff_reset_after: Duration::from_secs(30),
             obfs: None,
             max_tunnels: 4,
+            upload_rate: None,
         }
     }
 }
@@ -132,6 +138,7 @@ struct State {
 /// maintenance thread outlives the last handle only until its next tick.
 pub struct TunnelManager {
     cfg: TunnelConfig,
+    upload_pacer: Option<Arc<UploadPacer>>,
     state: Mutex<State>,
     rr: AtomicUsize,
     /// Keeps the maintenance loop's channel open; dropping the last manager
@@ -145,6 +152,7 @@ impl TunnelManager {
     pub fn start(cfg: TunnelConfig) -> Arc<Self> {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let mgr = Arc::new(Self {
+            upload_pacer: cfg.upload_rate.map(|rate| Arc::new(UploadPacer::new(rate))),
             cfg,
             state: Mutex::new(State {
                 tunnels: Vec::new(),
@@ -318,7 +326,7 @@ fn maintenance_loop(mgr: Arc<TunnelManager>, stop_rx: mpsc::Receiver<()>) {
                 now >= state.next_attempt
             };
             if due {
-                match dial(&cfg) {
+                match dial_with_pacer(&cfg, mgr.upload_pacer.clone()) {
                     Ok(session) => {
                         let session = Arc::new(session);
                         log::info!(
@@ -373,7 +381,7 @@ fn maintenance_loop(mgr: Arc<TunnelManager>, stop_rx: mpsc::Receiver<()>) {
                 mgr.state.lock().unwrap().tunnels.len() + 1,
                 max_tunnels
             );
-            match dial(&cfg) {
+            match dial_with_pacer(&cfg, mgr.upload_pacer.clone()) {
                 Ok(session) => {
                     let session = Arc::new(session);
                     log::info!(
@@ -445,10 +453,18 @@ pub fn scale_threshold(cap: u32) -> u32 {
 /// The session id is generated BEFORE the carrier connects — the header
 /// mask keys derive from it (see `mask.rs`).
 pub fn dial(cfg: &TunnelConfig) -> Result<Session, Error> {
+    dial_with_pacer(
+        cfg,
+        cfg.upload_rate.map(|rate| Arc::new(UploadPacer::new(rate))),
+    )
+}
+
+fn dial_with_pacer(cfg: &TunnelConfig, pacer: Option<Arc<UploadPacer>>) -> Result<Session, Error> {
     match &cfg.obfs {
         None => {
             let sid = crate::session::SessionId::generate();
             let carrier = TcpCarrier::connect(cfg.server, &cfg.psk, sid.as_bytes())?;
+            carrier.set_upload_pacer(pacer);
             Session::connect_pre_shared_with_sid(carrier, cfg.psk, cfg.session.clone(), sid)
         }
         Some(ObfsMode::Rand(_)) => {
@@ -459,6 +475,7 @@ pub fn dial(cfg: &TunnelConfig) -> Result<Session, Error> {
                 sid.as_bytes(),
                 cfg.obfs.as_ref().unwrap(),
             )?;
+            carrier.set_upload_pacer(pacer);
             Session::connect_pre_shared_with_sid(carrier, cfg.psk, cfg.session.clone(), sid)
         }
         // SSH mimicry: the RawLink hello packet rides the post-NEWKEYS
@@ -473,6 +490,7 @@ pub fn dial(cfg: &TunnelConfig) -> Result<Session, Error> {
                 &early,
                 sid.as_bytes(),
             )?;
+            carrier.set_upload_pacer(pacer);
             Session::connect_pre_shared_preamble(carrier, cfg.psk, cfg.session.clone(), sid)
         }
     }

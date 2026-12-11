@@ -1,10 +1,11 @@
+use crate::carrier::pacing::UploadPacer;
 use crate::carrier::{Carrier, CarrierAddress};
 use crate::error::{CarrierError, Error};
 use crate::mask::{ClientRecvMasker, ClientSendMasker, ServerRecvMasker, ServerSendMasker};
 use crate::obfs::{self, ObfsMode};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const TCP_MTU: usize = 65535;
@@ -150,7 +151,7 @@ impl StreamReadHalf {
 /// `Obfs` replaces it on the wire with masked framing and re-adds the
 /// prefix on the receive side.
 pub(crate) enum StreamWriteHalf {
-    Plain(TcpStream, SendMask),
+    Plain(TcpStream, SendMask, Option<Arc<UploadPacer>>),
     Obfs(Box<obfs::ObfWriteHalf>, SendMask),
 }
 impl StreamWriteHalf {
@@ -160,7 +161,7 @@ impl StreamWriteHalf {
         // single stack-copy write; obfs modes use the two-slice frame API.
         debug_assert!(pkt.len() >= crate::config::HEADER_LEN);
         match self {
-            Self::Plain(s, mask) => {
+            Self::Plain(s, mask, pacer) => {
                 // ONE write syscall for any packet size: prefix + payload
                 // leave together, so no stray 2-byte segment rides in front
                 // of every packet (an extra skb per packet and a delayed-ACK
@@ -172,7 +173,10 @@ impl StreamWriteHalf {
                 if let Err(e) = mask.apply(&mut buf[2..2 + crate::config::HEADER_LEN]) {
                     return Err(io_error(e));
                 }
-                s.write_all(&buf[..2 + pkt.len()])
+                match pacer {
+                    Some(pacer) => pacer.write_all(s, &buf[..2 + pkt.len()], None),
+                    None => s.write_all(&buf[..2 + pkt.len()]),
+                }
             }
             Self::Obfs(o, mask) => {
                 let mut hdr = [0u8; crate::config::HEADER_LEN];
@@ -208,11 +212,24 @@ pub struct TcpCarrier {
     local: TcpAddr,
     remote: TcpAddr,
     mtu: usize,
+    send_mtu: std::sync::atomic::AtomicUsize,
     read_buf: Mutex<ReadBuffer>,
     eof: std::sync::atomic::AtomicBool,
 }
 
 impl TcpCarrier {
+    /// Install before starting the session, so the first data packet is paced.
+    /// Handshake flights are deliberately unchanged.
+    pub(crate) fn set_upload_pacer(&self, pacer: Option<Arc<UploadPacer>>) {
+        self.send_mtu.store(
+            pacer.as_ref().map_or(TCP_MTU, |pacer| pacer.packet_size()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        match &mut *self.write_stream.lock().unwrap() {
+            StreamWriteHalf::Plain(_, _, current) => *current = pacer,
+            StreamWriteHalf::Obfs(writer, _) => writer.set_upload_pacer(pacer),
+        }
+    }
     /// Plain connect with header masking. `sid` is the session id the
     /// session above WILL use (the mask keys depend on it — the client
     /// generates the id before dialing; see `client::dial`).
@@ -345,7 +362,7 @@ fn self_from_connected(
                 .map_err(|e| Error::Carrier(CarrierError::new("tcp", "clone", format!("{e}"))))?;
             (
                 StreamReadHalf::Plain(s, recv_mask),
-                StreamWriteHalf::Plain(write_stream, send_mask),
+                StreamWriteHalf::Plain(write_stream, send_mask, None),
             )
         }
         Some(mode) => {
@@ -394,6 +411,7 @@ fn self_from_connected(
         local: TcpAddr(local),
         remote: TcpAddr(remote),
         mtu: TCP_MTU,
+        send_mtu: std::sync::atomic::AtomicUsize::new(TCP_MTU),
         read_buf: Mutex::new(ReadBuffer::new()),
         eof: std::sync::atomic::AtomicBool::new(false),
     })
@@ -486,6 +504,9 @@ impl Carrier for TcpCarrier {
     fn mtu(&self) -> usize {
         self.mtu
     }
+    fn send_mtu(&self) -> usize {
+        self.send_mtu.load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn local_addr(&self) -> TcpAddr {
         self.local
     }
@@ -574,6 +595,82 @@ impl TcpListenerCarrier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receive(carrier: &TcpCarrier) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "carrier receive timed out");
+            if let Some((_, bytes)) = carrier.recv().unwrap() {
+                return bytes;
+            }
+        }
+    }
+
+    #[test]
+    fn upload_pacing_preserves_all_wire_modes_and_does_not_block_receiving() {
+        let psk = [0x42; 32];
+        let sid = 1234u64;
+        for mode in [
+            None,
+            Some(ObfsMode::Rand(obfs::ObfsConfig::default())),
+            Some(ObfsMode::Ssh(crate::obfs_ssh::SshObfsConfig::default())),
+        ] {
+            let listener = match &mode {
+                None => TcpListenerCarrier::bind("127.0.0.1:0".parse().unwrap(), &psk),
+                Some(mode) => {
+                    TcpListenerCarrier::bind_obfs("127.0.0.1:0".parse().unwrap(), &psk, mode)
+                }
+            }
+            .unwrap();
+            let addr = listener.local_addr();
+            let accept = std::thread::spawn(move || listener.accept().unwrap());
+            let client = match &mode {
+                None => TcpCarrier::connect(addr, &psk, &sid.to_le_bytes()),
+                Some(mode) => TcpCarrier::connect_obfs(addr, &psk, &sid.to_le_bytes(), mode),
+            }
+            .unwrap();
+            let server = accept.join().unwrap();
+            assert_eq!(client.send_mtu(), TCP_MTU);
+            client.set_upload_pacer(Some(Arc::new(UploadPacer::new(
+                std::num::NonZeroU64::new(32_000).unwrap(),
+            ))));
+            assert_eq!(client.send_mtu(), crate::config::MIN_MTU);
+            assert_eq!(client.mtu(), TCP_MTU, "pacing must not shrink receive MTU");
+            let header = crate::packet::PacketHeader::new(sid, 1, false)
+                .to_bytes()
+                .to_vec();
+            client.send(client.local_addr(), &header).unwrap();
+            assert_eq!(receive(&server), header);
+
+            let client = Arc::new(client);
+            let sending = Arc::clone(&client);
+            let mut data = header.clone();
+            data.extend((0..64_000).map(|i| (i % 251) as u8));
+            let expected = data.clone();
+            let start = Instant::now();
+            let sender =
+                std::thread::spawn(move || sending.send(sending.local_addr(), &data).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            // A large unpaced response must remain readable during a paced
+            // upload, including when it exceeds the sender's smaller budget.
+            server.send(server.local_addr(), &expected).unwrap();
+            let read_start = Instant::now();
+            assert_eq!(receive(&client), expected);
+            assert!(
+                read_start.elapsed() < Duration::from_secs(1),
+                "paced writer blocked receiving"
+            );
+            assert!(
+                !sender.is_finished(),
+                "paced upload finished before receive check"
+            );
+            sender.join().unwrap();
+            assert!(start.elapsed() >= Duration::from_millis(1900));
+            assert_eq!(receive(&server), expected);
+            client.set_upload_pacer(None);
+            assert_eq!(client.send_mtu(), TCP_MTU);
+        }
+    }
 
     #[test]
     fn obfs_handshake_restores_socket_data_timeouts() {

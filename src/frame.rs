@@ -24,6 +24,7 @@ pub enum Frame {
     ConnectionClose(ConnectionCloseFrame),
     Ping(PingFrame),
     Pong(PongFrame),
+    MaxStreamData(MaxStreamDataFrame),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFrame {
@@ -73,6 +74,13 @@ pub struct PongFrame {
     pub echo: u64,
 }
 
+/// Absolute byte offset up to which the peer may send DATA on this stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaxStreamDataFrame {
+    pub stream_id: u32,
+    pub limit: u64,
+}
+
 /// Max random padding appended to PING/PONG frames (8..=56-byte body).
 /// Breaks the fixed-size heartbeat signature: a keepalive is no longer
 /// always exactly 11 wire bytes on the carrier.
@@ -91,6 +99,7 @@ impl Frame {
             Self::OpenStream(_) => 4,
             Self::CloseStream(_) => 12,
             Self::ResetStream(_) => 13,
+            Self::MaxStreamData(_) => 12,
             Self::OpenTcp(f) => 7 + f.addr.len(),
             Self::OpenTcpResponse(f) => 9 + f.reason.len().min(1024),
             Self::ConnectionClose(f) => 5 + f.reason.len().min(1024),
@@ -107,6 +116,12 @@ impl Frame {
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         let start = out.len();
         match self {
+            Self::MaxStreamData(f) => {
+                out.push(0x02);
+                out.extend_from_slice(&12u16.to_le_bytes());
+                out.extend_from_slice(&f.stream_id.to_le_bytes());
+                out.extend_from_slice(&f.limit.to_le_bytes());
+            }
             Self::Data(f) => {
                 out.push(0x03);
                 out.extend_from_slice(&((12 + f.payload.len()) as u16).to_le_bytes());
@@ -201,6 +216,15 @@ impl Frame {
         }
         let body = &bytes[FRAME_HEADER_LEN..total];
         let frame = match ty {
+            0x02 => {
+                if body.len() != 12 {
+                    return Err(Error::Malformed("max_stream_data".into()));
+                }
+                Self::MaxStreamData(MaxStreamDataFrame {
+                    stream_id: u32::from_le_bytes(body[..4].try_into().unwrap()),
+                    limit: u64::from_le_bytes(body[4..].try_into().unwrap()),
+                })
+            }
             0x00 => {
                 if body.len() < 8 {
                     return Err(Error::Malformed("ping".into()));

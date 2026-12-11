@@ -14,6 +14,13 @@ RawLink is a fast, encrypted TCP tunnel written in Rust.
 - Automatically reconnects when a tunnel fails.
 - Supports multiple tunnels.
 - Uses a pre-shared key to authenticate connections.
+- Per-stream receive flow control keeps slow downloads from blocking other connections.
+
+**Upgrade note:** Protocol v4 adds mandatory per-stream receive credit. Upgrade
+both client and server together; v3 and v4 peers are not compatible. Each stream
+allows up to 4 MiB of unread tunnel data per direction. A slow reader pauses only
+that stream's sender and can resume without a timeout-based reset. Streams still
+share a TCP carrier, so packet loss and link saturation can affect all streams.
 
 ## How It Works
 
@@ -61,6 +68,28 @@ rawlink client --server <server-ip>:6123 \
 # use it
 curl --proxy socks5h://127.0.0.1:1080 https://example.com
 ```
+
+### Slow or lossy upstream links
+
+If uploads cause retransmission stalls or make other connections stop responding,
+try pacing the client's upload below the usable upstream capacity:
+
+```sh
+rawlink client --server <server-ip>:6123 --psk <64-hex-chars> \
+    --obfs ssh --upload-rate 50K
+```
+
+`50K` means **50,000 bytes/second**, not 50 kilobits/second. Plain byte counts,
+`K`/`KB`, `M`/`MB`, and binary `KiB`/`MiB` suffixes are supported. The default is
+`--upload-rate off`; faster links are not throttled automatically.
+
+The budget is shared across all client tunnels (including reconnects), counts
+post-handshake framing/padding/dummy bytes, and releases small writes rather
+than bursting whole packets. TCP/IP and WireGuard overhead and retransmissions
+are additional, so leave headroom below your measured upload speed. Reads and
+downloads are not rate-limited. The SSH/obfs handshake is unchanged; no server
+configuration or additional protocol change is needed for pacing. This mitigates
+bursts but does not eliminate packet loss or shared-TCP head-of-line blocking.
 
 With SSH obfuscation:
 
