@@ -1,12 +1,13 @@
-//! AES-256-GCM AEAD + HKDF-SHA256 key derivation.
-//!
-//! `TrafficKey` caches the constructed `Aes256Gcm` cipher so the AES key
-//! schedule is expanded ONCE per key instead of once per packet.
+//! Cached packet AEAD + HKDF-SHA256 key derivation.
 use crate::config::{AEAD_KEY_LEN, AEAD_NONCE_LEN};
 use crate::error::Error;
-use aes_gcm::Aes256Gcm;
+#[cfg(not(feature = "chacha"))]
+use aes_gcm::Aes256Gcm as PacketCipher;
+#[cfg(not(feature = "chacha"))]
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use hkdf::Hkdf;
+#[cfg(feature = "chacha")]
+use ring::aead::{self, LessSafeKey as PacketCipher};
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -41,11 +42,16 @@ impl Direction {
 pub struct TrafficKey {
     key: [u8; AEAD_KEY_LEN],
     salt: [u8; AEAD_NONCE_LEN],
-    cipher: Aes256Gcm,
+    cipher: PacketCipher,
 }
 impl TrafficKey {
     pub fn from_bytes(key: [u8; AEAD_KEY_LEN], salt: [u8; AEAD_NONCE_LEN]) -> Self {
-        let cipher = Aes256Gcm::new((&key).into());
+        #[cfg(not(feature = "chacha"))]
+        let cipher = PacketCipher::new((&key).into());
+        #[cfg(feature = "chacha")]
+        let cipher = PacketCipher::new(
+            aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &key).expect("32-byte key"),
+        );
         Self { key, salt, cipher }
     }
     pub fn key(&self) -> &[u8; AEAD_KEY_LEN] {
@@ -54,7 +60,7 @@ impl TrafficKey {
     pub fn salt(&self) -> &[u8; AEAD_NONCE_LEN] {
         &self.salt
     }
-    pub fn cipher(&self) -> &Aes256Gcm {
+    pub fn cipher(&self) -> &PacketCipher {
         &self.cipher
     }
 }
@@ -102,6 +108,8 @@ impl std::fmt::Debug for TrafficKeySet {
 pub fn derive_keys(session_id: &[u8; 8], psk: &[u8; 32]) -> TrafficKeySet {
     let mut transcript = Vec::with_capacity(24);
     transcript.extend_from_slice(b"rawlink-v05");
+    #[cfg(feature = "chacha")]
+    transcript.extend_from_slice(b"/chacha20-poly1305");
     transcript.extend_from_slice(session_id);
     let prk = hmac_sha256(b"rawlink-hs-salt", psk);
     let mut prk_arr = [0u8; 32];
@@ -147,6 +155,7 @@ fn expand_label(prk: &[u8; 32], label: &str, context: &[u8], length: usize) -> V
 }
 /// Encrypt with a direction's cached cipher. `aad` is authenticated but
 /// not encrypted (the 17-byte packet header).
+#[cfg(not(feature = "chacha"))]
 pub fn encrypt(tk: &TrafficKey, pn: u64, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
     let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
     tk.cipher()
@@ -161,6 +170,7 @@ pub fn encrypt(tk: &TrafficKey, pn: u64, plaintext: &[u8], aad: &[u8]) -> Result
 }
 /// Decrypt with a direction's cached cipher. Caller is responsible for
 /// replay filtering (see `session::replay`).
+#[cfg(not(feature = "chacha"))]
 pub fn decrypt(tk: &TrafficKey, pn: u64, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
     let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
     tk.cipher()
@@ -172,4 +182,36 @@ pub fn decrypt(tk: &TrafficKey, pn: u64, ciphertext: &[u8], aad: &[u8]) -> Resul
             },
         )
         .map_err(|_| Error::Crypto("AES-256-GCM authentication failed".into()))
+}
+
+#[cfg(feature = "chacha")]
+pub fn encrypt(tk: &TrafficKey, pn: u64, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
+    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
+    let mut buf = Vec::with_capacity(plaintext.len() + aead::CHACHA20_POLY1305.tag_len());
+    buf.extend_from_slice(plaintext);
+    tk.cipher()
+        .seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce.0),
+            aead::Aad::from(aad),
+            &mut buf,
+        )
+        .map_err(|_| Error::Crypto("ChaCha20-Poly1305 encrypt failed".into()))?;
+    Ok(buf)
+}
+
+#[cfg(feature = "chacha")]
+pub fn decrypt(tk: &TrafficKey, pn: u64, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
+    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
+    let mut buf = ciphertext.to_vec();
+    let len = tk
+        .cipher()
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key(nonce.0),
+            aead::Aad::from(aad),
+            &mut buf,
+        )
+        .map_err(|_| Error::Crypto("ChaCha20-Poly1305 authentication failed".into()))?
+        .len();
+    buf.truncate(len);
+    Ok(buf)
 }

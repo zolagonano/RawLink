@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::frame::OpenTcpFrame;
 use crate::session::Session;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,37 +45,34 @@ fn uniform_close_delay() -> Duration {
 /// would park a bridge thread and leave the client hanging.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Dial `host:port` with a hard timeout. Acceptes `ip:port` directly and
-/// resolves `name:port` (first working address wins). TCP_NODELAY is set
+/// Share one connect budget across addresses after synchronous DNS resolution.
+/// The first working address wins. TCP_NODELAY is set
 /// on the dialed socket — the bridge's writes to the destination must not
 /// be Nagle-delayed (40 ms tail latency on small responses).
 pub fn dial_with_timeout(dest: &str) -> std::io::Result<TcpStream> {
-    use std::net::ToSocketAddrs;
-    let dial = |addr: SocketAddr| -> std::io::Result<TcpStream> {
-        let s = TcpStream::connect_timeout(&addr, DIAL_TIMEOUT)?;
-        s.set_nodelay(true).ok();
-        Ok(s)
-    };
-    match dest.parse::<SocketAddr>() {
-        Ok(addr) => dial(addr),
-        Err(_) => {
-            let addrs: Vec<SocketAddr> = dest.to_socket_addrs()?.collect();
-            if addrs.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("resolution of {dest} produced no addresses"),
-                ));
+    let mut addrs = dest.to_socket_addrs()?;
+    let deadline = Instant::now() + DIAL_TIMEOUT;
+    let mut last = None;
+    while let Some(addr) = addrs.next() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = remaining / (addrs.len() + 1) as u32;
+        if timeout.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => {
+                s.set_nodelay(true).ok();
+                return Ok(s);
             }
-            let mut last = None;
-            for addr in addrs {
-                match dial(addr) {
-                    Ok(s) => return Ok(s),
-                    Err(e) => last = Some(e),
-                }
-            }
-            Err(last.unwrap())
+            Err(e) => last = Some(e),
         }
     }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("resolution of {dest} produced no addresses"),
+        )
+    }))
 }
 
 /// Map a dial failure's io kind onto the OPEN_TCP_RESPONSE status byte
