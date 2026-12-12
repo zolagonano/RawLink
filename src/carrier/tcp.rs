@@ -21,10 +21,8 @@ const DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// with TCP_NODELAY).
 const WRITE_BUF: usize = 65537;
 
-/// Read chunk for the receive path. 16KB meant 4+ syscalls to assemble one
-/// 64KB packet; 64KB assembles a max-size packet in one read when the data
-/// has already arrived.
-const RECV_CHUNK: usize = 65536;
+/// Room for a complete maximum-size frame, including the length prefix.
+const RECV_CHUNK: usize = TCP_MTU + 2;
 
 fn tune_socket(s: &TcpStream) {
     // SOCKET BUFFERS: deliberately NOT set. Explicit SO_RCVBUF/SO_SNDBUF is
@@ -40,21 +38,30 @@ fn tune_socket(s: &TcpStream) {
 pub struct TcpAddr(pub SocketAddr);
 impl CarrierAddress for TcpAddr {}
 
-/// Cursor-based receive buffer: compaction happens only when the consumed
-/// prefix passes 8KB, so the amortized cost per packet is ~zero.
+/// Read directly into reusable storage. Compact only when full.
 struct ReadBuffer {
     buf: Vec<u8>,
     pos: usize,
+    end: usize,
 }
 impl ReadBuffer {
     fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(16384),
+            buf: vec![0; RECV_CHUNK],
             pos: 0,
+            end: 0,
         }
     }
     fn available(&self) -> usize {
-        self.buf.len() - self.pos
+        self.end - self.pos
+    }
+    fn read_space(&mut self) -> &mut [u8] {
+        if self.end == self.buf.len() {
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.end -= self.pos;
+            self.pos = 0;
+        }
+        &mut self.buf[self.end..]
     }
     /// Extract the next length-prefixed packet if fully buffered.
     fn take_packet(&mut self, mtu: usize) -> Result<Option<Vec<u8>>, Error> {
@@ -74,11 +81,8 @@ impl ReadBuffer {
         }
         let pkt = self.buf[self.pos + 2..self.pos + 2 + len].to_vec();
         self.pos += 2 + len;
-        if self.pos >= self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        } else if self.pos >= 8192 {
-            self.buf.drain(..self.pos);
+        if self.pos == self.end {
+            self.end = 0;
             self.pos = 0;
         }
         Ok(Some(pkt))
@@ -461,10 +465,9 @@ impl Carrier for TcpCarrier {
                 }
                 return Ok(Some((self.remote, pkt)));
             }
-            let mut tmp = [0u8; RECV_CHUNK];
             // Use read_stream (separate from write_stream) so the
             // writer's write_all doesn't block us.
-            let read_res = self.read_stream.lock().unwrap().read(&mut tmp);
+            let read_res = self.read_stream.lock().unwrap().read(rb.read_space());
             match read_res {
                 Ok(0) => {
                     self.mark_eof();
@@ -474,7 +477,7 @@ impl Carrier for TcpCarrier {
                         "EOF: peer closed connection",
                     )));
                 }
-                Ok(n) => rb.buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => rb.end += n,
                 Err(e) => match e.kind() {
                     std::io::ErrorKind::Interrupted => continue,
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
@@ -595,6 +598,23 @@ impl TcpListenerCarrier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_prefix_then_maximum_frame() {
+        let mut rb = ReadBuffer::new();
+        let dst = rb.read_space();
+        dst[..2].copy_from_slice(&65534u16.to_le_bytes());
+        dst[65536] = 0xff;
+        rb.end = RECV_CHUNK;
+        assert_eq!(rb.take_packet(TCP_MTU).unwrap().unwrap().len(), 65534);
+        assert!(rb.take_packet(TCP_MTU).unwrap().is_none());
+        let dst = rb.read_space();
+        dst[0] = 0xff;
+        dst[1..].fill(42);
+        rb.end += 1 + TCP_MTU;
+        assert_eq!(rb.take_packet(TCP_MTU).unwrap().unwrap(), vec![42; TCP_MTU]);
+        assert_eq!(rb.available(), 0);
+    }
 
     fn receive(carrier: &TcpCarrier) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(5);

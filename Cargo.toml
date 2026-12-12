@@ -17,8 +17,10 @@ path = "src/bin/rawlink.rs"
 [features]
 default = ["std"]
 std = []
+chacha = ["dep:ring"]
 
 [dependencies]
+ring = { version = "0.17.14", optional = true }
 rand = "0.9"
 aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }
 chacha20 = "0.9"

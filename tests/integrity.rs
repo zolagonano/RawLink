@@ -136,10 +136,10 @@ fn wait_until<F: Fn() -> bool>(deadline_ms: u64, f: F) -> bool {
 /// Server-side accept + read worker. Collects each payload as a String and
 /// reports the exact sequence received — a duplicated DATA frame would show
 /// up as an extra entry.
-fn server_reader(server: Arc<Session>, n_streams: usize, tx: mpsc::Sender<Vec<String>>) {
+fn server_reader(server: Arc<Session>, n_streams: usize, tx: mpsc::Sender<Vec<(u16, String)>>) {
     let mut received = Vec::new();
     for _ in 0..n_streams {
-        let (stream, _otc) = match server.accept_open_tcp() {
+        let (stream, otc) = match server.accept_open_tcp() {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("server accept_open_tcp failed: {e}");
@@ -148,7 +148,9 @@ fn server_reader(server: Arc<Session>, n_streams: usize, tx: mpsc::Sender<Vec<St
             }
         };
         match stream.read() {
-            Ok(b) if !b.is_empty() => received.push(String::from_utf8_lossy(&b).into_owned()),
+            Ok(b) if !b.is_empty() => {
+                received.push((otc.port, String::from_utf8_lossy(&b).into_owned()))
+            }
             other => {
                 eprintln!("server stream read unexpected: {other:?}");
                 let _ = tx.send(received);
@@ -183,12 +185,14 @@ fn duplicates_and_replays_do_not_corrupt_or_kill_session() {
     s2.open_tcp(1, vec![127, 0, 0, 1], 8081).unwrap();
     s2.write(b"payload-two").unwrap();
 
-    let got = rx
+    let mut got = rx
         .recv_timeout(Duration::from_secs(15))
         .expect("server reader did not finish in time");
+    // Independent streams can be accepted in either order.
+    got.sort_by_key(|(port, _)| *port);
     assert_eq!(
         got,
-        vec!["payload-one".to_string(), "payload-two".to_string()],
+        vec![(8080, "payload-one".into()), (8081, "payload-two".into())],
         "duplicated packets corrupted the stream data or killed the accept loop"
     );
     assert!(client.is_alive());

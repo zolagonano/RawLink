@@ -7,7 +7,7 @@ RawLink is a fast, encrypted TCP tunnel written in Rust.
 
 ## Features
 
-- Encrypted connections using AES-256-GCM.
+- Encrypted connections using AES-256-GCM by default or ChaCha20-Poly1305.
 - One connection can carry many streams.
 - Optional traffic obfuscation to make the connection harder to recognize.
 - Optional SSH traffic mimicry.
@@ -22,13 +22,31 @@ allows up to 4 MiB of unread tunnel data per direction. A slow reader pauses onl
 that stream's sender and can resume without a timeout-based reset. Streams still
 share a TCP carrier, so packet loss and link saturation can affect all streams.
 
+## Throughput
+
+Use a release build. On CPUs without hardware AES acceleration, try
+ChaCha20-Poly1305 by building **both endpoints** with:
+
+```sh
+cargo build --release --features chacha
+```
+
+Run `target/release/rawlink` with the usual arguments. The cipher is fixed at
+build time; mixed builds cannot authenticate. To use AES-256-GCM, build both
+ends with `cargo build --release` instead.
+
+For 200 MB/s you need more than 1.6 Gbit/s of link capacity. The 4 MiB stream
+window also limits throughput at higher latency: at 50 ms round-trip time
+one stream tops out around 84 MB/s. Independent parallel transfers can use
+separate windows.
+
 ## How It Works
 
 RawLink takes traffic from a local SOCKS5 proxy, encrypts it, and sends it through a tunnel to the remote server. The server decrypts the data and forwards it to its destination. Multiple connections can share the same tunnel.
 
 ### Packet Format
 
-RawLink encrypts data using AES-256-GCM (support for other encryption schemes can be added in the future) and adds information such as a session ID and packet number. When using TCP, each packet also has a length prefix so the receiver can identify where it ends.
+RawLink authenticates the session ID and packet number and encrypts each packet body. TCP adds a length prefix. The diagram shows the default AES build.
 
 ```text
  byte 0        bytes 1..9              bytes 9..17          bytes 17..
