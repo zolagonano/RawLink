@@ -1,4 +1,4 @@
-//! RawLink v0.5 — a reliable, encrypted, multiplexed transport with a
+//! RawLink v0.2.0 — a reliable, encrypted, multiplexed transport with a
 //! pluggable carrier, plus the SOCKS5/TCP-bridge proxy edges.
 //!
 //! Layer map (WHITEPAPER §4):
