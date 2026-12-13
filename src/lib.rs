@@ -11,24 +11,18 @@
 //!      client               TunnelManager — reconnect + scale-out policy
 //!      bridge               shared socket ↔ stream pump
 //! ```
-pub mod bridge;
 pub mod carrier;
-pub mod client;
 pub mod config;
-pub mod crypto;
 pub mod error;
-pub mod frame;
-pub mod mask;
 pub mod obfs;
-pub mod obfs_ssh;
-pub mod packet;
-pub mod server;
+pub mod protocol;
+pub mod proxy;
 pub mod session;
-pub mod socks;
-pub mod stream;
 
 pub use config::Config;
 pub use error::Error;
-pub use obfs::{ObfsConfig, ObfsMode};
-pub use obfs_ssh::SshObfsConfig;
-pub use session::{Session, Stream};
+pub use obfs::ssh::SshObfsConfig;
+pub use obfs::{ObfsConfig, ObfsMode, mask, ssh as obfs_ssh};
+pub use protocol::{crypto, frame, packet};
+pub use proxy::{bridge, client, server, socks};
+pub use session::{Session, Stream, stream};

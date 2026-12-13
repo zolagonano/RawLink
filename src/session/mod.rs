@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod replay;
+pub mod stream;
 use replay::ReplayWindow;
 
 /// Protocol-level cap on frames decoded from a single packet. Mode-

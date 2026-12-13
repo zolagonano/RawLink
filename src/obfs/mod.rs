@@ -38,6 +38,9 @@
 //!   by the uniform probe response + close behaviour, and the inner session
 //!   still requires a full PSK authentication.
 
+pub mod mask;
+pub mod ssh;
+
 use chacha20::{Key as ChachaKey, XChaCha20, XNonce};
 use cipher::{KeyIvInit, StreamCipher};
 use hkdf::Hkdf;

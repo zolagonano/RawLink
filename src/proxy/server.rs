@@ -10,6 +10,7 @@
 //! Serving: each `OPEN_TCP` request dials the destination in its own thread
 //! (one slow `connect()` never blocks other streams), answers with a status
 //! that maps 1:1 onto the SOCKS5 reply code, and bridges via [`bridge`].
+use super::errors::AdmissionError;
 use crate::bridge;
 use crate::carrier::Carrier;
 use crate::config::Config;
@@ -297,11 +298,6 @@ fn format_dest(open: &OpenTcpFrame) -> Option<String> {
         }
         _ => None,
     }
-}
-
-enum AdmissionError {
-    Timeout,
-    Carrier(Error),
 }
 
 /// Poll the carrier for the first packet until the deadline.
