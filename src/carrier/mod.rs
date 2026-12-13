@@ -1,5 +1,6 @@
 //! Carrier abstraction — sim, tcp. NO UDP fallback, NO custom-IP.
 use crate::error::Error;
+pub mod errors;
 pub(crate) mod pacing;
 pub mod sim;
 pub mod tcp;
