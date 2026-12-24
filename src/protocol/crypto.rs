@@ -4,7 +4,7 @@ use crate::error::Error;
 #[cfg(not(feature = "chacha"))]
 use aes_gcm::Aes256Gcm as PacketCipher;
 #[cfg(not(feature = "chacha"))]
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use hkdf::Hkdf;
 #[cfg(feature = "chacha")]
 use ring::aead::{self, LessSafeKey as PacketCipher};
@@ -64,11 +64,6 @@ impl TrafficKey {
         &self.cipher
     }
 }
-impl Clone for TrafficKey {
-    fn clone(&self) -> Self {
-        Self::from_bytes(self.key, self.salt)
-    }
-}
 impl Drop for TrafficKey {
     fn drop(&mut self) {
         self.key.zeroize();
@@ -83,7 +78,6 @@ impl std::fmt::Debug for TrafficKey {
             .finish()
     }
 }
-#[derive(Clone)]
 pub struct TrafficKeySet {
     pub c2s: TrafficKey,
     pub s2c: TrafficKey,
@@ -111,107 +105,117 @@ pub fn derive_keys(session_id: &[u8; 8], psk: &[u8; 32]) -> TrafficKeySet {
     #[cfg(feature = "chacha")]
     transcript.extend_from_slice(b"/chacha20-poly1305");
     transcript.extend_from_slice(session_id);
-    let prk = hmac_sha256(b"rawlink-hs-salt", psk);
-    let mut prk_arr = [0u8; 32];
-    prk_arr.copy_from_slice(&prk);
-    let c2s_key = expand_label(&prk_arr, "c2s_key_0", &transcript, AEAD_KEY_LEN);
-    let c2s_salt = expand_label(&prk_arr, "c2s_nonce_0", &transcript, AEAD_NONCE_LEN);
-    let s2c_key = expand_label(&prk_arr, "s2c_key_0", &transcript, AEAD_KEY_LEN);
-    let s2c_salt = expand_label(&prk_arr, "s2c_nonce_0", &transcript, AEAD_NONCE_LEN);
-    let mut ck = [0u8; AEAD_KEY_LEN];
-    ck.copy_from_slice(&c2s_key);
-    let mut cs = [0u8; AEAD_NONCE_LEN];
-    cs.copy_from_slice(&c2s_salt);
-    let mut sk = [0u8; AEAD_KEY_LEN];
-    sk.copy_from_slice(&s2c_key);
-    let mut ss = [0u8; AEAD_NONCE_LEN];
-    ss.copy_from_slice(&s2c_salt);
+    let prk = hmac_sha256(b"rawlink-hs-salt", &[psk]);
+    let ck = expand_label(&prk, "c2s_key_0", &transcript);
+    let cs = expand_label(&prk, "c2s_nonce_0", &transcript);
+    let sk = expand_label(&prk, "s2c_key_0", &transcript);
+    let ss = expand_label(&prk, "s2c_nonce_0", &transcript);
     TrafficKeySet {
         c2s: TrafficKey::from_bytes(ck, cs),
         s2c: TrafficKey::from_bytes(sk, ss),
     }
 }
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     use hmac::{Hmac, Mac};
-    type HmacSha256 = Hmac<Sha256>;
-    let mut mac = <HmacSha256 as hmac::Mac>::new_from_slice(key).expect("hmac");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac");
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
 }
-fn expand_label(prk: &[u8; 32], label: &str, context: &[u8], length: usize) -> Vec<u8> {
+pub(crate) fn hkdf_expand<const N: usize>(prk: &[u8; 32], info: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    Hkdf::<Sha256>::from_prk(prk)
+        .unwrap()
+        .expand(info, &mut out)
+        .unwrap();
+    out
+}
+fn expand_label<const N: usize>(prk: &[u8; 32], label: &str, context: &[u8]) -> [u8; N] {
     let mut full_label = Vec::with_capacity(6 + label.len());
     full_label.extend_from_slice(b"rl-05");
     full_label.extend_from_slice(label.as_bytes());
     let mut info = Vec::with_capacity(2 + 1 + full_label.len() + 1 + context.len());
-    info.extend_from_slice(&(length as u16).to_be_bytes());
+    info.extend_from_slice(&(N as u16).to_be_bytes());
     info.push(full_label.len() as u8);
     info.extend_from_slice(&full_label);
     info.push(context.len() as u8);
     info.extend_from_slice(context);
-    let h = Hkdf::<Sha256>::from_prk(prk).expect("hkdf");
-    let mut okm = vec![0u8; length];
-    h.expand(&info, &mut okm).expect("expand");
-    okm
+    hkdf_expand(prk, &info)
 }
-/// Encrypt with a direction's cached cipher. `aad` is authenticated but
-/// not encrypted (the 17-byte packet header).
-#[cfg(not(feature = "chacha"))]
+// The packet header is already in the output buffer and must stay plaintext.
+pub(crate) fn encrypt_in_place(
+    tk: &TrafficKey,
+    pn: u64,
+    buf: &mut Vec<u8>,
+    start: usize,
+    aad: &[u8],
+) -> Result<(), Error> {
+    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
+    #[cfg(not(feature = "chacha"))]
+    let tag = tk
+        .cipher()
+        .encrypt_in_place_detached((&nonce.0).into(), aad, &mut buf[start..]);
+    #[cfg(feature = "chacha")]
+    let tag = {
+        let n = aead::Nonce::assume_unique_for_key(nonce.0);
+        let a = aead::Aad::from(aad);
+        if start == 0 {
+            return tk
+                .cipher()
+                .seal_in_place_append_tag(n, a, buf)
+                .map_err(|_| Error::Crypto("seal failed".into()));
+        }
+        tk.cipher()
+            .seal_in_place_separate_tag(n, a, &mut buf[start..])
+    };
+    buf.extend_from_slice(
+        tag.map_err(|_| Error::Crypto("seal failed".into()))?
+            .as_ref(),
+    );
+    Ok(())
+}
+pub(crate) fn decrypt_in_place<'a>(
+    tk: &TrafficKey,
+    pn: u64,
+    buf: &'a mut [u8],
+    aad: &[u8],
+) -> Result<&'a [u8], Error> {
+    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
+    let failed = || Error::Crypto("authentication failed".into());
+    #[cfg(not(feature = "chacha"))]
+    {
+        let (data, tag) = buf.split_at_mut(
+            buf.len()
+                .checked_sub(crate::config::AEAD_TAG_LEN)
+                .ok_or_else(failed)?,
+        );
+        tk.cipher()
+            .decrypt_in_place_detached((&nonce.0).into(), aad, data, (&*tag).into())
+            .map_err(|_| failed())?;
+        Ok(data)
+    }
+    #[cfg(feature = "chacha")]
+    {
+        Ok(tk
+            .cipher()
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(nonce.0),
+                aead::Aad::from(aad),
+                buf,
+            )
+            .map_err(|_| failed())?)
+    }
+}
 pub fn encrypt(tk: &TrafficKey, pn: u64, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
-    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
-    tk.cipher()
-        .encrypt(
-            (&nonce.0).into(),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| Error::Crypto("AES-256-GCM encrypt failed".into()))
-}
-/// Decrypt with a direction's cached cipher. Caller is responsible for
-/// replay filtering (see `session::replay`).
-#[cfg(not(feature = "chacha"))]
-pub fn decrypt(tk: &TrafficKey, pn: u64, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
-    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
-    tk.cipher()
-        .decrypt(
-            (&nonce.0).into(),
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
-        .map_err(|_| Error::Crypto("AES-256-GCM authentication failed".into()))
-}
-
-#[cfg(feature = "chacha")]
-pub fn encrypt(tk: &TrafficKey, pn: u64, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
-    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
-    let mut buf = Vec::with_capacity(plaintext.len() + aead::CHACHA20_POLY1305.tag_len());
+    let mut buf = Vec::with_capacity(plaintext.len() + crate::config::AEAD_TAG_LEN);
     buf.extend_from_slice(plaintext);
-    tk.cipher()
-        .seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key(nonce.0),
-            aead::Aad::from(aad),
-            &mut buf,
-        )
-        .map_err(|_| Error::Crypto("ChaCha20-Poly1305 encrypt failed".into()))?;
+    encrypt_in_place(tk, pn, &mut buf, 0, aad)?;
     Ok(buf)
 }
-
-#[cfg(feature = "chacha")]
 pub fn decrypt(tk: &TrafficKey, pn: u64, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
-    let nonce = Nonce::from_salt_and_pn(tk.salt(), pn);
     let mut buf = ciphertext.to_vec();
-    let len = tk
-        .cipher()
-        .open_in_place(
-            aead::Nonce::assume_unique_for_key(nonce.0),
-            aead::Aad::from(aad),
-            &mut buf,
-        )
-        .map_err(|_| Error::Crypto("ChaCha20-Poly1305 authentication failed".into()))?
-        .len();
+    let len = decrypt_in_place(tk, pn, &mut buf, aad)?.len();
     buf.truncate(len);
     Ok(buf)
 }

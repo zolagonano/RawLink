@@ -41,13 +41,11 @@
 pub mod mask;
 pub mod ssh;
 
+use crate::crypto::{hkdf_expand, hmac_sha256};
 use chacha20::{Key as ChachaKey, XChaCha20, XNonce};
 use cipher::{KeyIvInit, StreamCipher};
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use rand::Rng;
 use rand::RngCore;
-use sha2::Sha256;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -72,8 +70,6 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LEN_MASK: u32 = 0xFFFF;
 const PAD_SHIFT: u32 = 16;
 const DUMMY_BIT: u32 = 1 << 23;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Which obfuscation a connection uses.
 ///
@@ -148,35 +144,19 @@ impl ObfsConfig {
 /// Long-lived obfs PRK: extracted once from the PSK (same pattern as the
 /// session key derivation in crypto::derive_keys).
 fn obfs_prk(psk: &[u8; 32]) -> [u8; 32] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(psk).expect("hmac");
-    mac.update(b"rawlink-obfs-v1/salt");
-    let out = mac.finalize().into_bytes();
-    let mut prk = [0u8; 32];
-    prk.copy_from_slice(&out);
-    prk
-}
-
-fn expand(prk: &[u8; 32], label: &[u8], len: usize) -> Vec<u8> {
-    let h = Hkdf::<Sha256>::from_prk(prk).expect("hkdf");
-    let mut okm = vec![0u8; len];
-    h.expand(label, &mut okm).expect("expand");
-    okm
+    hmac_sha256(psk, &[b"rawlink-obfs-v1/salt"])
 }
 
 fn hmac8(key: &[u8; 32], data: &[u8]) -> [u8; 8] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("hmac");
-    mac.update(data);
-    let out = mac.finalize().into_bytes();
+    let digest = hmac_sha256(key, &[data]);
+    let out = digest;
     [
         out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
     ]
 }
 
 fn hello_key(prk: &[u8; 32]) -> [u8; 32] {
-    let k = expand(prk, b"rawlink-obfs-v1 hello-tag", 32);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&k);
-    out
+    hkdf_expand(prk, b"rawlink-obfs-v1 hello-tag")
 }
 
 /// Per-connection traffic keys for one direction. The 24-byte nonces are
@@ -192,21 +172,11 @@ fn derive_stream_keys(
     client_random: &[u8; 32],
     server_random: &[u8; 32],
 ) -> (DirectionKeys, DirectionKeys) {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(prk).expect("hmac");
-    mac.update(b"rawlink-obfs-v1/ks");
-    mac.update(client_random);
-    mac.update(server_random);
-    let ks_prk = mac.finalize().into_bytes();
-    let mut kp = [0u8; 32];
-    kp.copy_from_slice(&ks_prk);
-    let mut ck = [0u8; 32];
-    ck.copy_from_slice(&expand(&kp, b"rawlink-obfs-v1 c2s key", 32));
-    let mut cn = [0u8; 24];
-    cn.copy_from_slice(&expand(&kp, b"rawlink-obfs-v1 c2s nonce", 24));
-    let mut sk = [0u8; 32];
-    sk.copy_from_slice(&expand(&kp, b"rawlink-obfs-v1 s2c key", 32));
-    let mut sn = [0u8; 24];
-    sn.copy_from_slice(&expand(&kp, b"rawlink-obfs-v1 s2c nonce", 24));
+    let kp = hmac_sha256(prk, &[b"rawlink-obfs-v1/ks", client_random, server_random]);
+    let ck = hkdf_expand(&kp, b"rawlink-obfs-v1 c2s key");
+    let cn = hkdf_expand(&kp, b"rawlink-obfs-v1 c2s nonce");
+    let sk = hkdf_expand(&kp, b"rawlink-obfs-v1 s2c key");
+    let sn = hkdf_expand(&kp, b"rawlink-obfs-v1 s2c nonce");
     (
         DirectionKeys { key: ck, nonce: cn },
         DirectionKeys { key: sk, nonce: sn },

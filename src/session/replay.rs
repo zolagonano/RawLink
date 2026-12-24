@@ -1,104 +1,53 @@
-//! Sliding-window anti-replay detector for received packet numbers.
-//!
-//! Mirrors the IPSec/QUIC approach: track the highest authenticated PN and
-//! a 128-bit bitmap covering the 128 PNs below it. A PN is accepted iff it
-//! is new (above `max_pn`, or falling inside the window at an unset bit).
-//! Marks are made ONLY after the packet has authenticated successfully, so
-//! an attacker cannot burn window bits with unauthenticated garbage.
-//!
-//! On a TCP carrier packets arrive in order, so in practice every old PN is
-//! a replay; the bitmap keeps the detector correct even if a carrier
-//! reorders (e.g. the sim carrier with variable delay).
-
-const WINDOW_BITS: u64 = 128;
-
-#[derive(Debug)]
+//! Bit i records the authenticated packet max_pn - i.
+#[derive(Debug, Default)]
 pub struct ReplayWindow {
-    /// Highest PN ever accepted (0 = none yet; real PNs start at 1).
     max_pn: u64,
-    /// Bit i (0..=127) set means `max_pn - i` was already accepted.
-    /// Bit 0 corresponds to `max_pn` itself.
-    bitmap: [u64; 2],
+    bitmap: u128,
 }
-
 impl ReplayWindow {
     pub fn new() -> Self {
-        Self {
-            max_pn: 0,
-            bitmap: [0; 2],
-        }
+        Self::default()
     }
-
-    /// Check whether `pn` is a duplicate/replay WITHOUT marking it.
     pub fn is_duplicate(&self, pn: u64) -> bool {
-        if pn == 0 {
-            return true;
-        }
         if pn > self.max_pn {
             return false;
         }
         let age = self.max_pn - pn;
-        if age >= WINDOW_BITS {
-            return true;
-        }
-        let (word, bit) = ((age / 64) as usize, (age % 64) as u32);
-        self.bitmap[word] & (1u64 << bit) != 0
+        pn == 0 || age >= 128 || self.bitmap & (1 << age) != 0
     }
-
-    /// Mark `pn` as seen. Only call after a successful authenticity check.
-    /// Returns false if the PN was already marked (duplicate).
     pub fn mark(&mut self, pn: u64) -> bool {
-        if pn == 0 {
+        if self.is_duplicate(pn) {
             return false;
         }
         if pn > self.max_pn {
-            // Shift the window forward. PNs that fall out of the bottom
-            // are implicitly "seen" (they are older than the window and
-            // is_duplicate() already rejects them by age).
-            let shift = (pn - self.max_pn) as u32;
+            let shift = pn - self.max_pn;
+            self.bitmap = if shift >= 128 {
+                0
+            } else {
+                self.bitmap << shift
+            };
             self.max_pn = pn;
-            if shift >= WINDOW_BITS as u32 {
-                self.bitmap = [0; 2];
-            } else if shift >= 64 {
-                self.bitmap = [0, self.bitmap[0] << (shift - 64)];
-            } else if shift > 0 {
-                self.bitmap = [
-                    (self.bitmap[0] << shift) | (self.bitmap[1] >> (64 - shift)),
-                    (self.bitmap[1] << shift) | (self.bitmap[0] >> (64 - shift)),
-                ];
-            }
-            // Set bit 0 (== max_pn).
-            self.bitmap[0] |= 1;
-            return true;
         }
-        let age = self.max_pn - pn;
-        if age >= WINDOW_BITS {
-            return false;
-        }
-        let (word, bit) = ((age / 64) as usize, (age % 64) as u32);
-        let mask = 1u64 << bit;
-        if self.bitmap[word] & mask != 0 {
-            return false; // duplicate
-        }
-        self.bitmap[word] |= mask;
+        self.bitmap |= 1 << (self.max_pn - pn);
         true
     }
-
-    #[allow(dead_code)] // exposed for diagnostics/tests
-    pub fn max_pn(&self) -> u64 {
-        self.max_pn
-    }
 }
-
-impl Default for ReplayWindow {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jumps_leave_gaps_unmarked() {
+        let mut w = ReplayWindow::new();
+        for pn in 1..=70 {
+            assert!(w.mark(pn));
+        }
+        assert!(w.mark(80));
+        assert!((71..80).all(|pn| !w.is_duplicate(pn)));
+        assert!(w.mark(140));
+        assert!((81..140).all(|pn| !w.is_duplicate(pn)));
+        assert!(w.mark(140 + (1 << 32)));
+        assert!(!w.is_duplicate(139 + (1 << 32)));
+    }
 
     #[test]
     fn accepts_first_and_sequential_pns() {

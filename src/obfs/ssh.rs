@@ -52,12 +52,10 @@
 //!   handshake whose inner key material is wrong completes the SSH
 //!   theater and is closed by the uniform admission delay.
 
+use crate::crypto::{hkdf_expand, hmac_sha256};
 use crate::error::Error;
 use crate::obfs::{self, DirectionKeys, ObfReadHalf, ObfWriteHalf, ObfsConfig};
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use rand::RngCore;
-use sha2::Sha256;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -151,22 +149,8 @@ fn inner_cfg(cfg: &SshObfsConfig) -> ObfsConfig {
 // Key derivation (domain-separated from the rand mode)
 // ---------------------------------------------------------------------------
 
-type HmacSha256 = Hmac<Sha256>;
-
 fn ssh_prk(psk: &[u8; 32]) -> [u8; 32] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(psk).expect("hmac");
-    mac.update(b"rawlink-obfs-ssh-v1/salt");
-    let out = mac.finalize().into_bytes();
-    let mut prk = [0u8; 32];
-    prk.copy_from_slice(&out);
-    prk
-}
-
-fn expand(prk: &[u8; 32], label: &[u8], len: usize) -> Vec<u8> {
-    let h = Hkdf::<Sha256>::from_prk(prk).expect("hkdf");
-    let mut okm = vec![0u8; len];
-    h.expand(label, &mut okm).expect("expand");
-    okm
+    hmac_sha256(psk, &[b"rawlink-obfs-ssh-v1/salt"])
 }
 
 /// Stream keys for the data phase, bound to BOTH handshake randoms. `q_c`
@@ -179,20 +163,11 @@ fn derive_stream_keys(
     q_c: &[u8; 32],
     f: &[u8; 32],
 ) -> (DirectionKeys, DirectionKeys) {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(prk).expect("hmac");
-    mac.update(b"rawlink-obfs-ssh-v1/ks");
-    mac.update(q_c);
-    mac.update(f);
-    let mut kp = [0u8; 32];
-    kp.copy_from_slice(&mac.finalize().into_bytes());
-    let mut ck = [0u8; 32];
-    ck.copy_from_slice(&expand(&kp, b"rawlink-obfs-ssh-v1 c2s key", 32));
-    let mut cn = [0u8; 24];
-    cn.copy_from_slice(&expand(&kp, b"rawlink-obfs-ssh-v1 c2s nonce", 24));
-    let mut sk = [0u8; 32];
-    sk.copy_from_slice(&expand(&kp, b"rawlink-obfs-ssh-v1 s2c key", 32));
-    let mut sn = [0u8; 24];
-    sn.copy_from_slice(&expand(&kp, b"rawlink-obfs-ssh-v1 s2c nonce", 24));
+    let kp = hmac_sha256(prk, &[b"rawlink-obfs-ssh-v1/ks", q_c, f]);
+    let ck = hkdf_expand(&kp, b"rawlink-obfs-ssh-v1 c2s key");
+    let cn = hkdf_expand(&kp, b"rawlink-obfs-ssh-v1 c2s nonce");
+    let sk = hkdf_expand(&kp, b"rawlink-obfs-ssh-v1 s2c key");
+    let sn = hkdf_expand(&kp, b"rawlink-obfs-ssh-v1 s2c nonce");
     (
         DirectionKeys { key: ck, nonce: cn },
         DirectionKeys { key: sk, nonce: sn },
@@ -206,10 +181,7 @@ fn derive_stream_keys(
 /// (RFC 8652 field sizes) but not a curve point — see the limitations
 /// note in OBFUSCATION.md.
 fn hostkey_bytes(prk: &[u8; 32]) -> [u8; 32] {
-    let k = expand(prk, b"rawlink-obfs-ssh-v1 hostkey", 32);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&k);
-    out
+    hkdf_expand(prk, b"rawlink-obfs-ssh-v1 hostkey")
 }
 
 /// A "signature" for DH_REPLY: 64 bytes keyed by the handshake randoms —
@@ -219,16 +191,10 @@ fn hostkey_bytes(prk: &[u8; 32]) -> [u8; 32] {
 /// value only needs the right shape.
 fn signature_bytes(prk: &[u8; 32], q_c: &[u8; 32], f: &[u8; 32]) -> [u8; 64] {
     let mut out = [0u8; 64];
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(prk).expect("hmac");
-    mac.update(b"rawlink-obfs-ssh-v1/sig");
-    mac.update(q_c);
-    mac.update(f);
-    out[..32].copy_from_slice(&mac.finalize().into_bytes());
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(prk).expect("hmac");
-    mac.update(b"rawlink-obfs-ssh-v1/sig2");
-    mac.update(q_c);
-    mac.update(f);
-    out[32..].copy_from_slice(&mac.finalize().into_bytes());
+    let digest = hmac_sha256(prk, &[b"rawlink-obfs-ssh-v1/sig", q_c, f]);
+    out[..32].copy_from_slice(&digest);
+    let digest = hmac_sha256(prk, &[b"rawlink-obfs-ssh-v1/sig2", q_c, f]);
+    out[32..].copy_from_slice(&digest);
     out
 }
 
@@ -550,20 +516,21 @@ pub fn client_handshake(
         .map_err(io_err("send newkeys"))?;
     let (read, mut write) = obfs::build_halves(stream, &inner_cfg(cfg), c2s, s2c, true)?;
     if let Some(e) = early
-        && e.len() >= crate::config::HEADER_LEN {
-            write
-                .write_frame2(
-                    &e[..crate::config::HEADER_LEN],
-                    &e[crate::config::HEADER_LEN..],
-                )
-                .map_err(|e| {
-                    Error::Carrier(crate::error::CarrierError::new(
-                        "obfs-ssh",
-                        "early data",
-                        format!("{e}"),
-                    ))
-                })?;
-        }
+        && e.len() >= crate::config::HEADER_LEN
+    {
+        write
+            .write_frame2(
+                &e[..crate::config::HEADER_LEN],
+                &e[crate::config::HEADER_LEN..],
+            )
+            .map_err(|e| {
+                Error::Carrier(crate::error::CarrierError::new(
+                    "obfs-ssh",
+                    "early data",
+                    format!("{e}"),
+                ))
+            })?;
+    }
     Ok((read, write))
 }
 

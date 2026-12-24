@@ -10,7 +10,7 @@
 //!   condvar ([`SendWaker`]) and is woken the instant new work is enqueued.
 use crate::carrier::Carrier;
 use crate::config::{Config, HEADER_LEN};
-use crate::crypto::{self, Direction, TrafficKeySet};
+use crate::crypto::{self, Direction, TrafficKey, TrafficKeySet};
 use crate::error::Error;
 use crate::frame::*;
 use crate::packet::PacketHeader;
@@ -240,9 +240,6 @@ impl Stream {
         }
     }
     pub fn write(&self, data: &[u8]) -> Result<usize, Error> {
-        // A peer FIN leaves our write side open. A reset drops the command
-        // receiver, also waking writers blocked on a full channel.
-        // An empty DATA frame would be indistinguishable from PeerFin.
         if data.is_empty() {
             return Ok(0);
         }
@@ -253,8 +250,6 @@ impl Stream {
         Ok(data.len())
     }
     pub fn read(&self) -> Result<Vec<u8>, Error> {
-        // Data buffered by wait_for_open_tcp_response has delivery priority:
-        // it arrived BEFORE whatever is currently in rx_evt.
         if let Some(d) = self.pending_data.lock().unwrap().pop_front() {
             self.consumed(d.len());
             return Ok(d);
@@ -334,7 +329,6 @@ impl Stream {
                 Ok(StreamEvent::PeerFin) => {
                     self.rx_evt_depth
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    // Peer closed before answering the dial.
                     return Err(Error::Application("closed".into()));
                 }
                 Ok(StreamEvent::PeerReset(_)) => {
@@ -406,10 +400,6 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        // try_send: Drop must never block on a full command channel. If all
-        // slots hold queued Writes, the driver still learns about the drop
-        // via channel disconnect when the last Stream handle goes away —
-        // and a missed Drop command only delays cleanup, never loses data.
         let _ = self.tx_cmd.try_send(StreamCommand::Drop);
         self.waker.notify();
     }
@@ -418,14 +408,8 @@ impl Drop for Stream {
 struct DriverStream {
     tx_evt: mpsc::SyncSender<StreamEvent>,
     rx_cmd: mpsc::Receiver<StreamCommand>,
-    send_buf: VecDeque<(u64, Vec<u8>)>,
-    /// Running total of bytes in send_buf. Incremented when pushing,
-    /// decremented when popping. Replaces the O(N) scan
-    /// `ds.send_buf.iter().map(|(_, d)| d.len() as u64).sum()`
-    /// that was called on EVERY try_recv iteration in
-    /// drain_stream_commands — with 20 streams × 64 entries × 4
-    /// commands, that was 5120 iterations per drain call.
-    send_buf_bytes: u64,
+    send_buf: VecDeque<u8>,
+    send_offset: u64,
     next_offset: u64,
     /// Set to true when the application calls Stream::close() (or
     /// the bridge thread does so after seeing Ok(0) on its TCP).
@@ -490,12 +474,8 @@ struct PendingEvents {
 struct SessionInner {
     role: Role,
     session_id: SessionId,
-    keys: TrafficKeySet,
-    /// Anti-replay detector for the receive direction. A packet number is
-    /// accepted only once; marks happen after successful authentication.
-    recv_replay: ReplayWindow,
     config: Config,
-    streams: HashMap<StreamId, DriverStream>,
+    streams: std::collections::BTreeMap<StreamId, DriverStream>,
     /// Last DATA stream served; resume after it even across packet boundaries.
     send_cursor: Option<StreamId>,
     /// (tx_cmd, rx_evt, rx_evt_depth) for streams opened by the peer
@@ -674,10 +654,8 @@ impl Session {
         let inner = Arc::new(Mutex::new(SessionInner {
             role,
             session_id: sid.clone(),
-            keys,
-            recv_replay: ReplayWindow::new(),
             config,
-            streams: HashMap::new(),
+            streams: Default::default(),
             send_cursor: None,
             unclaimed: HashMap::new(),
             open_tcp_tx,
@@ -707,12 +685,6 @@ impl Session {
             waker: Arc::clone(&waker),
         }));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        // CLIENT hello: enqueue an authenticated Ping IMMEDIATELY. The
-        // server's admission phase waits (up to ADMISSION_TIMEOUT, 5 s) for
-        // the client's first packet to verify the PSK — an idle client that
-        // sends nothing would be rejected on a timer. The server's
-        // admission read completes instantly and the frame is dispatched
-        // normally (replayed via PreLoadedCarrier → answered with a Pong).
         if role == Role::Client && !preamble {
             inner
                 .lock()
@@ -721,12 +693,15 @@ impl Session {
                 .push_back(Frame::Ping(PingFrame { echo: 0 }));
         }
         let carrier = Arc::new(carrier);
+        let keys = Arc::new(keys);
+        let recv_keys = Arc::clone(&keys);
+        let session_id = sid.as_u64();
         let rc = Arc::clone(&carrier);
         let ri = Arc::clone(&inner);
         let ra = Arc::clone(&alive);
         let j = thread::Builder::new()
             .name(format!("rl-{}", sid.as_u64()))
-            .spawn(move || recv_loop(rc, ri, ra))
+            .spawn(move || recv_loop(rc, ri, ra, session_id, recv_keys, role))
             .map_err(|e| Error::Transport(format!("spawn recv: {e}")))?;
         drop(j); // detached recv thread; exits via the alive flag
         let sc = Arc::clone(&carrier);
@@ -735,7 +710,7 @@ impl Session {
         let sw = Arc::clone(&waker);
         let j2 = thread::Builder::new()
             .name(format!("rl-send-{}", sid.as_u64()))
-            .spawn(move || sender_loop(sc, si, rx_cmd, sa, sw))
+            .spawn(move || sender_loop(sc, si, rx_cmd, sa, sw, keys, role))
             .map_err(|e| Error::Transport(format!("spawn sender: {e}")))?;
         drop(j2); // detached sender thread; exits via the alive flag
         waker.notify(); // the pre-queued hello Ping must leave immediately
@@ -752,8 +727,6 @@ impl Session {
         self.tx_cmd
             .send(SessionCommand::OpenStream { reply: tx })
             .map_err(|_| Error::Application("closed".into()))?;
-        // Wake the send thread so the OpenStream is processed (and its
-        // OPEN_STREAM frame packed) within microseconds.
         self.inner.lock().unwrap().waker.notify();
         rx.recv().map_err(|_| Error::Application("closed".into()))?
     }
@@ -782,9 +755,6 @@ impl Session {
                             ));
                         }
                         None => {
-                            // Duplicate OPEN_TCP for an already-accepted
-                            // stream (dup carrier, replay, buggy peer) —
-                            // must not kill the accept loop.
                             log::warn!(
                                 "accept_open_tcp: no unclaimed handle for sid={sid:?} (duplicate OPEN_TCP?) — ignoring"
                             );
@@ -826,8 +796,7 @@ impl Session {
         let mut streams_at_send_cap = 0u32;
         let mut streams_at_rx_evt_cap = 0u32;
         for ds in g.streams.values() {
-            // O(1): send_buf_bytes is maintained incrementally.
-            let bytes: u64 = ds.send_buf_bytes;
+            let bytes: u64 = ds.send_buf.len() as u64;
             send_buf_total_bytes += bytes;
             let depth = ds.rx_evt_depth.load(std::sync::atomic::Ordering::Relaxed);
             rx_evt_total_depth += depth;
@@ -921,18 +890,8 @@ fn signal_shutdown(
         g.stats.bytes_sent,
         g.stats.bytes_recv,
     );
-    // Drain all streams — dropping tx_evt senders causes bridge
-    // threads' rx.recv() to return Disconnected, which Stream::read()
-    // handles as SessionClosed. This wakes up bridge threads blocked
-    // on stream.read() without needing to send through the (possibly
-    // full) bounded channel.
     //
-    // For bridge threads blocked on TCP read (socks_read.read() or
-    // tcp_read.read()), the bridge thread will exit when
-    // stream.write() returns Err (because tx_cmd is also dropped
-    // when the DriverStream is dropped) or when the TCP socket gets
-    // a read timeout (bridge threads set read timeouts).
-    let drained: Vec<(StreamId, DriverStream)> = g.streams.drain().collect();
+    let drained = std::mem::take(&mut g.streams);
     g.unclaimed.clear();
     g.pending_events.clear();
     g.pending_total = 0;
@@ -941,7 +900,6 @@ fn signal_shutdown(
     drop(g); // release lock before doing anything else
     for (_, ds) in drained {
         ds.shutdown_socket();
-        // Dropping tx_evt and rx_cmd also wakes up bridge threads.
     }
 }
 
@@ -949,14 +907,17 @@ fn recv_loop<C: Carrier>(
     carrier: Arc<C>,
     inner: Arc<Mutex<SessionInner>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    session_id: u64,
+    keys: Arc<TrafficKeySet>,
+    role: Role,
 ) {
+    let key = keys.for_dir(role.recv_dir());
+    let mut replay = ReplayWindow::new();
     loop {
         if !alive.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         try_deliver_pending(&mut inner.lock().unwrap());
-        // Always read control traffic and other streams. DATA memory is bounded
-        // by per-stream credit, not by pausing this shared TCP connection.
         let max_reads = 64;
         let mut read_count = 0u32;
         loop {
@@ -965,13 +926,15 @@ fn recv_loop<C: Carrier>(
             }
             read_count += 1;
             match carrier.recv() {
-                Ok(Some((_, bytes))) => match handle_packet(&inner, &bytes) {
-                    Ok(_) => continue,
-                    Err(e) => {
-                        log::warn!("handle_packet: {e}");
-                        continue;
+                Ok(Some((_, mut bytes))) => {
+                    match handle_packet(&inner, session_id, key, &mut replay, &mut bytes) {
+                        Ok(_) => continue,
+                        Err(e) => {
+                            log::warn!("handle_packet: {e}");
+                            continue;
+                        }
                     }
-                },
+                }
                 Ok(None) => break,
                 Err(e) => {
                     log::warn!("carrier recv fatal: {e}");
@@ -980,10 +943,6 @@ fn recv_loop<C: Carrier>(
                 }
             }
         }
-        // Hand off control frames the recv path queued (Pong for a peer
-        // Ping, ResetStream for a rejected open): wake the sender if it
-        // has anything waiting in `outgoing`. A plain flag check under the
-        // lock — no allocation, no per-packet cost.
         let wake_sender = {
             let mut g = inner.lock().unwrap();
             std::mem::take(&mut g.outgoing_added)
@@ -996,17 +955,8 @@ fn recv_loop<C: Carrier>(
             waker.notify();
         }
         if read_count > 1 {
-            // Busy reading — go straight back to recv(); the carrier's
-            // read blocks in the syscall until data arrives or its
-            // timeout expires, so no further yield is needed.
             thread::yield_now();
         } else {
-            // Nothing arrived this pass (carrier returned None after its
-            // internal timeout). Loop immediately — try_deliver_pending
-            // above is the only work left and it is cheap. The carrier's
-            // own read timeout (5 ms on TCP) paces this idle cadence;
-            // for carriers whose recv() is non-blocking (sim), the small
-            // sleep prevents a hot spin.
             thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1034,7 +984,10 @@ fn sender_loop<C: Carrier>(
     rx_cmd: mpsc::Receiver<SessionCommand>,
     alive: Arc<std::sync::atomic::AtomicBool>,
     waker: Arc<SendWaker>,
+    keys: Arc<TrafficKeySet>,
+    role: Role,
 ) {
+    let key = keys.for_dir(role.send_dir());
     let carrier_mtu = carrier.send_mtu();
     let mode = {
         let g = inner.lock().unwrap();
@@ -1044,13 +997,12 @@ fn sender_loop<C: Carrier>(
         if !alive.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        // ---- 1) Session-level commands. ----
         match rx_cmd.try_recv() {
             Ok(SessionCommand::OpenStream { reply }) => {
                 let _ = reply.send(handle_open_stream(&inner));
             }
             Ok(SessionCommand::CloseSession) => {
-                pack_and_send_all(&carrier, &inner, &alive, carrier_mtu, mode);
+                pack_and_send_all(&carrier, &inner, &alive, carrier_mtu, mode, key);
                 {
                     let mut g = inner.lock().unwrap();
                     g.outgoing
@@ -1059,10 +1011,7 @@ fn sender_loop<C: Carrier>(
                             reason: "shutdown".into(),
                         }));
                 }
-                pack_and_send_all(&carrier, &inner, &alive, carrier_mtu, mode);
-                // Grace period: the writes above have only reached the
-                // kernel buffer; give the carrier a moment before the
-                // session tears the socket down.
+                pack_and_send_all(&carrier, &inner, &alive, carrier_mtu, mode, key);
                 thread::sleep(Duration::from_millis(50));
                 signal_shutdown(&inner, &alive, ShutdownReason::ApplicationDrop);
                 return;
@@ -1073,9 +1022,7 @@ fn sender_loop<C: Carrier>(
                 return;
             }
         }
-        // ---- 2) Stream commands → send_buf / control frames. ----
         drain_stream_commands(&inner);
-        // ---- 3) Keepalive: probes and dead-peer detection (v3: jittered). ----
         {
             let mut g = inner.lock().unwrap();
             let now = Instant::now();
@@ -1100,19 +1047,11 @@ fn sender_loop<C: Carrier>(
                 g.next_ping_at = now + jittered_ping_interval();
             }
         }
-        // ---- 4) Pack + write until nothing is left to send. ----
-        let sent = pack_and_send_all(&carrier, &inner, &alive, carrier_mtu, mode);
+        let sent = pack_and_send_all(&carrier, &inner, &alive, carrier_mtu, mode, key);
         if sent > 0 {
-            // More data may remain (budget-limited pass) — go straight
-            // back to the top so pending commands are drained first;
-            // yielding once lets the recv thread and app pumps run.
             thread::yield_now();
             continue;
         }
-        // Nothing to send — sender-idle tick: obfs dummy cover frames
-        // and coalesced-write tail flushes happen HERE (blocking
-        // carrier writes are fine on this thread), then sleep on the
-        // waker until new work arrives.
         if let Err(e) = carrier.idle_tick() {
             log::warn!("sender: carrier idle tick fatal: {e}");
             signal_shutdown(&inner, &alive, ShutdownReason::CarrierSendError);
@@ -1132,17 +1071,15 @@ fn pack_and_send_all<C: Carrier>(
     alive: &Arc<std::sync::atomic::AtomicBool>,
     carrier_mtu: usize,
     mode: crate::config::TransportMode,
+    key: &TrafficKey,
 ) -> usize {
     let mut budget = MAX_PACKS_PER_WAKE;
     let mut sent = 0usize;
     while budget > 0 {
-        match pack_one(inner, carrier_mtu, mode) {
+        match pack_one(inner, carrier_mtu, mode, key) {
             Ok(Some((packet, pings))) => {
                 budget -= 1;
                 let probe_started_at = (pings > 0).then(Instant::now);
-                // carrier.send() (for TCP) combines the length prefix +
-                // packet into ONE write_all call — 2 syscalls per packet
-                // total instead of 3.
                 match carrier.send(carrier.local_addr(), &packet) {
                     Ok(()) => {
                         sent += 1;
@@ -1154,8 +1091,6 @@ fn pack_and_send_all<C: Carrier>(
                             let sent_at = g.last_send;
                             g.last_ping_sent = sent_at;
                             g.stats.pings_sent += pings;
-                            // Traffic can arrive while carrier.send() is in
-                            // progress, including the reply to this probe.
                             if g.last_recv < started_at {
                                 g.first_unanswered_ping.get_or_insert(sent_at);
                             }
@@ -1185,38 +1120,24 @@ fn pack_one(
     inner: &Arc<Mutex<SessionInner>>,
     carrier_mtu: usize,
     mode: crate::config::TransportMode,
+    key: &TrafficKey,
 ) -> Result<Option<(Vec<u8>, u64)>, Error> {
-    // Phase 1 (under lock): frame pops + body encode +
-    // key/PN handoff. Phase 2 (lock released): AES-GCM encryption — up to
-    // ~64 KiB of crypto must never stall the recv thread or app threads.
     let built = {
         let mut g = inner.lock().unwrap();
         build_body_locked(&mut g, carrier_mtu, mode)?
     };
-    let Some(b) = built else { return Ok(None) };
-    // Hard invariant: the packed body must never exceed the carrier's
-    // payload capacity — an oversized packet is rejected by the peer's
-    // carrier (len > MTU) and would kill the session.
-    debug_assert!(
-        b.body.len() <= carrier_mtu.saturating_sub(HEADER_LEN + crate::config::AEAD_TAG_LEN),
-        "packed body {} exceeds carrier payload capacity",
-        b.body.len()
-    );
-    let header = PacketHeader::new(b.sid, b.pn, false);
-    let aad = header.to_bytes();
-    let ct = crypto::encrypt(&b.tk, b.pn, &b.body, &aad)?;
-    let mut wire = Vec::with_capacity(HEADER_LEN + ct.len());
-    wire.extend_from_slice(&aad);
-    wire.extend_from_slice(&ct);
-    Ok(Some((wire, b.pings)))
+    let Some(mut b) = built else { return Ok(None) };
+    let aad = PacketHeader::new(b.sid, b.pn, false).to_bytes();
+    let wire = &mut b.body;
+    wire[..HEADER_LEN].copy_from_slice(&aad);
+    crypto::encrypt_in_place(key, b.pn, wire, HEADER_LEN, &aad)?;
+    debug_assert!(wire.len() <= carrier_mtu);
+    Ok(Some((b.body, b.pings)))
 }
 
-/// What [`build_body_locked`] hands its caller: the encoded packet body
-/// plus everything needed to seal it (traffic key, session id, packet
-/// number). The caller encrypts WITHOUT holding the session lock.
+/// Encoded body and metadata for sealing outside the session lock.
 struct BuiltPacket {
     body: Vec<u8>,
-    tk: crate::crypto::TrafficKey,
     sid: u64,
     pn: u64,
     pings: u64,
@@ -1228,21 +1149,15 @@ fn build_body_locked(
     carrier_mtu: usize,
     mode: crate::config::TransportMode,
 ) -> Result<Option<BuiltPacket>, Error> {
-    // `body` is the single source of truth for packet fill: every frame is
-    // encoded into it exactly once, so body.len() always equals the sum of
-    // encoded frame sizes (the old code measured via a separate body_est
-    // counter and encoded every frame twice; the intermediate version of
-    // this refactor encoded ONLY outgoing-queue frames and silently dropped
-    // DATA/CloseStream bytes — caught by wire-level divergence tests).
-    let mut body: Vec<u8> = Vec::with_capacity(carrier_mtu);
-    let mut frames: Vec<Frame> = Vec::new();
+    let mut body = Vec::with_capacity(carrier_mtu);
+    body.resize(HEADER_LEN, 0);
+    let mut frame_count = 0usize;
     let mut pings = 0;
     {
         let max_frames = mode.max_frames_per_packet();
-        let max_body = carrier_mtu.saturating_sub(HEADER_LEN + crate::config::AEAD_TAG_LEN);
-        // Pop frames from outgoing. encoded_len() is pure arithmetic.
+        let max_body = carrier_mtu.saturating_sub(crate::config::AEAD_TAG_LEN);
         loop {
-            if frames.len() >= max_frames {
+            if frame_count >= max_frames {
                 break;
             }
             let Some(f) = g.outgoing.front() else { break };
@@ -1254,89 +1169,40 @@ fn build_body_locked(
                 pings += 1;
             }
             f.encode_into(&mut body);
-            frames.push(f);
+            frame_count += 1;
         }
-        // NOTE: stream_send_window is a SEND-BUFFER cap, enforced by
-        // drain_stream_commands (it stops adding data to send_buf when
-        // stream_bytes >= cap). The packer must NOT re-check the cap here —
-        // that would permanently stall a stream once it reaches the cap
-        // (there is no ACK mechanism to "un-saturate" it). Buffered data
-        // must always be packed and sent.
-        //
-        // DATA frames are capped at MAX_DATA_FRAME (16 KiB) even when the
-        // app writes bigger chunks: the frame is the RECEIVER's dispatch
-        // granularity. The exact-fit split below preserves per-stream byte
-        // order: the remainder of a split chunk is pushed back to the
-        // FRONT of that stream's send_buf.
         let mut total_sent_delta: u64 = 0;
-        let mut stream_ids: Vec<_> = g.streams.keys().copied().collect();
-        stream_ids.sort_unstable_by_key(|sid| sid.0);
-        if let Some(cursor) = g.send_cursor {
-            let start = stream_ids.partition_point(|sid| sid.0 <= cursor.0);
-            let len = stream_ids.len();
-            if len > 0 {
-                stream_ids.rotate_left(start % len);
-            }
-        }
-        'pull: while frames.len() < max_frames {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = StreamId(g.send_cursor.map_or(0, |id| id.0.wrapping_add(1)));
+        'pull: while frame_count < max_frames {
             let mut progressed = false;
-            for sid in &stream_ids {
-                let ds = g.streams.get_mut(sid).unwrap();
-                if frames.len() >= max_frames {
-                    break;
-                }
-                // Recompute per stream: body.len() changes on every take in
-                // this loop. (Computing `available` once per round served
-                // MULTIPLE streams with a stale value — four 16KB chunks
-                // packed into one packet and blew past the carrier MTU.)
-                let packet_space = max_body.saturating_sub(body.len() + 15);
-                if packet_space == 0 {
-                    break 'pull;
-                }
-                let Some(&(offset, _)) = ds.send_buf.front() else {
-                    continue;
-                };
-                let available = packet_space
-                    .min(MAX_DATA_FRAME)
-                    .min(ds.send_limit.saturating_sub(offset).min(usize::MAX as u64) as usize);
-                if available == 0 {
-                    continue;
-                }
-                g.send_cursor = Some(*sid);
-                let dlen = ds.send_buf.front().unwrap().1.len();
-                if dlen <= available {
-                    let (_, data) = ds.send_buf.pop_front().unwrap();
-                    ds.send_buf_bytes -= dlen as u64;
-                    total_sent_delta += dlen as u64;
-                    let f = Frame::Data(DataFrame {
-                        stream_id: sid.0,
-                        offset,
-                        payload: data,
-                    });
-                    f.encode_into(&mut body);
-                    frames.push(f);
-                    progressed = true;
-                } else {
-                    // Chunk larger than the remaining space: split it —
-                    // emit what fits, keep the rest at the FRONT so this
-                    // stream's byte order is preserved.
-                    let (offset, data) = ds.send_buf.pop_front().unwrap();
-                    ds.send_buf_bytes -= data.len() as u64;
-                    let first = data[..available].to_vec();
-                    let rest_offset = offset + available as u64;
-                    let rest = data[available..].to_vec();
-                    ds.send_buf_bytes += rest.len() as u64;
-                    ds.send_buf.push_front((rest_offset, rest));
-                    total_sent_delta += available as u64;
-                    let f = Frame::Data(DataFrame {
-                        stream_id: sid.0,
-                        offset,
-                        payload: first,
-                    });
-                    f.encode_into(&mut body);
-                    frames.push(f);
-                    // A frame-size or credit split need not fill the packet.
-                    // Continue with the next stream, then another fair round.
+            for range in [(Included(start), Unbounded), (Unbounded, Excluded(start))] {
+                for (sid, ds) in g.streams.range_mut(range) {
+                    if frame_count >= max_frames {
+                        break;
+                    }
+                    let packet_space = max_body.saturating_sub(body.len() + 15);
+                    if packet_space == 0 {
+                        break 'pull;
+                    }
+                    let n = packet_space.min(MAX_DATA_FRAME).min(ds.send_buf.len()).min(
+                        ds.send_limit
+                            .saturating_sub(ds.send_offset)
+                            .min(usize::MAX as u64) as usize,
+                    );
+                    if n == 0 {
+                        continue;
+                    }
+                    g.send_cursor = Some(*sid);
+                    Frame::encode_data_header(&mut body, sid.0, ds.send_offset, n);
+                    let (a, b) = ds.send_buf.as_slices();
+                    let first = n.min(a.len());
+                    body.extend_from_slice(&a[..first]);
+                    body.extend_from_slice(&b[..n - first]);
+                    ds.send_buf.drain(..n);
+                    ds.send_offset += n as u64;
+                    total_sent_delta += n as u64;
+                    frame_count += 1;
                     progressed = true;
                 }
             }
@@ -1345,10 +1211,8 @@ fn build_body_locked(
             }
         }
         g.total_sent += total_sent_delta;
-        // CloseStream emission: only after the stream's data is fully
-        // packed, and only if the 15-byte frame still fits.
         for (sid, ds) in g.streams.iter_mut() {
-            if frames.len() >= max_frames {
+            if frame_count >= max_frames {
                 break;
             }
             if body.len() + 15 > max_body {
@@ -1361,16 +1225,14 @@ fn build_body_locked(
                     final_offset: ds.next_offset,
                 });
                 f.encode_into(&mut body);
-                frames.push(f);
+                frame_count += 1;
             }
         }
-        if frames.is_empty() {
+        if frame_count == 0 {
             return Ok(None);
         }
-        let dir = g.role.send_dir();
         Ok(Some(BuiltPacket {
             body,
-            tk: g.keys.for_dir(dir).clone(),
             sid: g.session_id.as_u64(),
             pings,
             pn: {
@@ -1387,8 +1249,6 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
     if g.closing {
         return Err(Error::Application("closed".into()));
     }
-    // Enforce the stream cap for locally-opened streams too — handle_open_stream
-    // previously grew `streams` without any bound (config field was never checked).
     if g.streams.len() >= g.config.max_streams_per_session as usize {
         return Err(Error::ResourceLimit(format!(
             "max streams per session ({}) reached",
@@ -1400,7 +1260,6 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
     } else {
         1u32 << 31
     };
-    // Guard the stream-number space: `num` must never reach the role bit.
     const STREAM_NUM_LIMIT: u32 = 1 << 31;
     if g.next_stream_num >= STREAM_NUM_LIMIT - 1 {
         return Err(Error::ResourceLimit("stream number space exhausted".into()));
@@ -1417,7 +1276,7 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
             tx_evt,
             rx_cmd,
             send_buf: VecDeque::new(),
-            send_buf_bytes: 0,
+            send_offset: 0,
             next_offset: 0,
             fin_sent: false,
             close_stream_sent: false,
@@ -1440,7 +1299,6 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
     Ok(Stream::new(sid, tx_cmd, rx_evt, rx_evt_depth, waker, inner))
 }
 fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
-    // try_recv never blocks, so one lock covers the whole drain pass.
     let mut g = inner.lock().unwrap();
     let send_window = g.config.windows.stream_send_window;
     let mut all_cmds: Vec<(StreamId, StreamCommand)> = Vec::new();
@@ -1454,9 +1312,7 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
                 limit,
             }));
         }
-        let mut bytes = ds.send_buf_bytes;
-        // Count writes gathered in this pass too; a writer may refill the
-        // channel while we're draining it.
+        let mut bytes = ds.send_buf.len() as u64;
         while bytes < send_window {
             match ds.rx_cmd.try_recv() {
                 Ok(cmd) => {
@@ -1467,7 +1323,6 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    // The Drop hint can be lost when the channel is full.
                     ds.handle_dropped = true;
                     ds.fin_sent = true;
                     break;
@@ -1482,10 +1337,8 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
         };
         match cmd {
             StreamCommand::Write(data) => {
-                let off = ds.next_offset;
                 ds.next_offset += data.len() as u64;
-                ds.send_buf_bytes += data.len() as u64;
-                ds.send_buf.push_back((off, data));
+                ds.send_buf.extend(data);
             }
             StreamCommand::Close => {
                 ds.fin_sent = true;
@@ -1516,17 +1369,6 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
             }
         }
     }
-    // A stream is "dead" (safe to remove) only when ALL of:
-    //   * fin_sent     — local app called close()
-    //   * fin_recv     — peer sent CloseStream
-    //   * close_stream_sent — we actually emitted our CloseStream frame
-    //   * send_buf.is_empty() — no queued data left to pack
-    // The close_stream_sent check is CRITICAL: previously, the cleanup
-    // used only fin_sent && fin_recv && send_buf.is_empty(), which
-    // raced with build_outgoing_packet. The stream could be removed
-    // BEFORE the CloseStream frame was actually emitted, causing the
-    // peer to never see PeerFin — leading to a hung SOCKS5 client and
-    // the user-visible "carrier EOF" symptom on the next iteration.
     let dead: Vec<_> = g
         .streams
         .iter()
@@ -1537,8 +1379,6 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
             if ds.handle_dropped && !ds.fin_recv {
                 return Some((sid, true));
             }
-            // Keep the socket and stream ID available until pending input
-            // is handed to the app (or the stalled stream is reset).
             (ds.fin_sent
                 && ds.fin_recv
                 && ds.close_stream_sent
@@ -1548,9 +1388,6 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
         .collect();
     for (sid, abandoned) in dead {
         if abandoned {
-            // The handle is gone, so there is no consumer for the peer's
-            // remaining output. Data and control already queued by the app
-            // have been packed or will precede the reset in outgoing.
             reset_stream(&mut g, sid, 0);
         } else {
             remove_stream(&mut g, sid);
@@ -1585,50 +1422,38 @@ fn reset_stream(g: &mut SessionInner, sid: StreamId, code: u8) {
         g.outgoing_added = true;
     }
 }
-fn handle_packet(inner: &Arc<Mutex<SessionInner>>, bytes: &[u8]) -> Result<bool, Error> {
+fn handle_packet(
+    inner: &Arc<Mutex<SessionInner>>,
+    session_id: u64,
+    key: &TrafficKey,
+    replay: &mut ReplayWindow,
+    bytes: &mut [u8],
+) -> Result<bool, Error> {
     let header = PacketHeader::parse(bytes)?;
     let pn = header.packet_number;
-    let aad = &bytes[..HEADER_LEN];
-    // Lock #1: identity check + replay pre-filter + key handle. Decrypt
-    // runs OUTSIDE the lock — up to ~64KB of AES-GCM no longer stalls the
-    // writer thread and app threads while it completes.
-    let tk = {
-        let mut g = inner.lock().unwrap();
-        g.stats.packets_recv += 1;
-        if g.session_id.as_u64() != header.session_id {
+    let (aad, payload) = bytes.split_at_mut(HEADER_LEN);
+    let decoded = (|| {
+        if session_id != header.session_id {
             return Err(Error::Auth("session_id mismatch".into()));
         }
-        // Cheap pre-filter: reject replays BEFORE spending CPU on decrypt
-        // (an attacker cannot burn decryption cycles with recorded traffic).
-        if g.recv_replay.is_duplicate(pn) {
+        if replay.is_duplicate(pn) {
             return Err(Error::Replay(format!("replayed packet pn={pn}")));
         }
-        g.keys.for_dir(g.role.recv_dir()).clone()
-    };
-    let plaintext = crypto::decrypt(&tk, pn, &bytes[HEADER_LEN..], aad)?;
-    let (frames, _consumed) = Frame::parse_many(&plaintext, MAX_FRAMES_PER_PACKET)?;
-    // Lock #2 — ONE critical section for the whole packet: mark the PN as
-    // authenticated, update byte stats, flush pending events, then dispatch
-    // every frame. All channel sends on this path are try_send (never
-    // block), so holding the lock is deadlock-free. The old code took the
-    // lock once per FRAME plus twice per EVENT (~200 acquisitions per
-    // 64-frame packet).
+        let plaintext = crypto::decrypt_in_place(key, pn, payload, aad)?;
+        Frame::parse_many(plaintext, MAX_FRAMES_PER_PACKET)
+    })();
     let mut g = inner.lock().unwrap();
-    g.recv_replay.mark(pn);
+    g.stats.packets_recv += 1;
+    let (frames, _) = decoded?;
+    replay.mark(pn);
     g.last_recv = Instant::now();
     g.first_unanswered_ping = None;
-    // bytes_recv tracks WIRE bytes received (encrypted + header).
     g.stats.bytes_recv += bytes.len() as u64;
-    // Drain pending events BEFORE processing new frames — events queued
-    // earlier get priority.
     try_deliver_pending(&mut g);
-    // Process the entire packet; each stream enforces its own byte credit.
     let mut all_delivered = true;
     for frame in frames {
         dispatch_frame(&mut g, frame, &mut all_delivered)?;
     }
-    // Credit updates and PONGs must wake the sender immediately, not after
-    // an entire receive batch (which may be busy with a large download).
     let waker = std::mem::take(&mut g.outgoing_added).then(|| Arc::clone(&g.waker));
     drop(g);
     if let Some(waker) = waker {
@@ -1651,8 +1476,6 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
     let sids: Vec<StreamId> = g.pending_events.keys().copied().collect();
     for sid in sids {
         loop {
-            // Pop with a short borrow, then act — the borrow must not span
-            // check_order (which mutates other SessionInner fields).
             let front = g
                 .pending_events
                 .get_mut(&sid)
@@ -1667,8 +1490,6 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
                     }
                 }
                 Err(mpsc::TrySendError::Full(evt)) => {
-                    // Channel full — put the event back at the FRONT of
-                    // this stream's queue (strict FIFO) and move on.
                     if let Some(q) = g.pending_events.get_mut(&sid) {
                         q.events.push_front((tx, evt, seq));
                     }
@@ -1683,7 +1504,6 @@ fn try_deliver_pending(g: &mut SessionInner) -> bool {
             }
         }
     }
-    // Drop empty queues so the map doesn't grow with dead streams.
     g.pending_events.retain(|_, q| !q.events.is_empty());
     delivered_any
 }
@@ -1707,8 +1527,6 @@ fn deliver_event(
         0
     };
     if let Some(q) = g.pending_events.get_mut(&sid) {
-        // Bound event metadata too: tiny DATA writes must not turn one byte
-        // of receive credit into one heap-allocated pending event each.
         if let StreamEvent::Data(data) = &evt
             && let Some((_, StreamEvent::Data(tail), tail_seq)) = q.events.back_mut()
             && tail.len() + data.len() <= MAX_DATA_FRAME
@@ -1754,8 +1572,6 @@ fn reset_if_abandoned(g: &mut SessionInner, sid: StreamId, evt: StreamEvent, dis
     if let Some(ds) = g.streams.get(&sid) {
         ds.rx_evt_depth
             .fetch_sub(discarded as u64, std::sync::atomic::Ordering::Relaxed);
-        // A live producer with no consumer must stop immediately. If the
-        // peer already sent FIN, let any queued outbound data finish.
         if !ds.fin_recv && matches!(evt, StreamEvent::Data(_)) {
             reset_stream(g, sid, 0);
         }
@@ -1790,8 +1606,6 @@ fn dispatch_frame(
     match frame {
         Frame::MaxStreamData(update) => {
             if let Some(ds) = g.streams.get_mut(&StreamId(update.stream_id)) {
-                // Absolute credit is monotonic; duplicate/stale updates cannot
-                // shrink a window or grant the same bytes twice.
                 ds.send_limit = ds.send_limit.max(update.limit);
                 g.outgoing_added = true; // Wake sender blocked on stream credit.
             }
@@ -1807,12 +1621,8 @@ fn dispatch_frame(
                     log::warn!("DATA violates receive credit or follows FIN sid={sid:?}");
                     reset_stream(g, sid, 2);
                 } else if d.payload.is_empty() {
-                    // Crafted/empty DATA: an empty payload would be
-                    // indistinguishable from PeerFin by Stream::read — drop it.
                     log::debug!("empty DATA dropped sid={sid:?}");
                 } else if d.offset != ds.recv_next_offset {
-                    // On an ordered carrier, any offset deviation is a
-                    // duplicate/replay or an injection — never deliver it.
                     if d.offset < ds.recv_next_offset {
                         log::debug!(
                             "DATA duplicate/replay sid={sid:?} offset={} expected={}",
@@ -1836,15 +1646,11 @@ fn dispatch_frame(
                     deliver_event(g, sid, tx, StreamEvent::Data(d.payload), all_delivered);
                 }
             } else {
-                // In-flight DATA can still arrive after a local reset.
                 log::trace!("DATA on unknown stream {sid:?}");
             }
         }
         Frame::OpenStream(o) => {
             let sid = StreamId(o.stream_id);
-            // Role-bit sanity: peer-opened streams must carry the PEER's role bit
-            // (client opens 0x0…, server opens 0x8000_0000…). Prevents a malformed
-            // or hostile peer from colliding with our own stream IDs.
             let peer_bit = match g.role {
                 Role::Server => 0u32,
                 Role::Client => 1u32 << 31,
@@ -1852,9 +1658,7 @@ fn dispatch_frame(
             if (sid.0 >> 31) != (peer_bit >> 31) {
                 log::warn!("OPEN_STREAM with wrong role bit sid={sid:?} — ignoring");
             } else if g.streams.contains_key(&sid) {
-                // Duplicate open — ignore (stream already exists).
             } else if g.streams.len() >= g.config.max_streams_per_session as usize {
-                // Unclaimed streams already have an entry in `streams`.
                 log::warn!(
                     "OPEN_STREAM rejected: max_streams_per_session ({}) reached",
                     g.config.max_streams_per_session
@@ -1875,7 +1679,7 @@ fn dispatch_frame(
                         tx_evt,
                         rx_cmd,
                         send_buf: VecDeque::new(),
-                        send_buf_bytes: 0,
+                        send_offset: 0,
                         next_offset: 0,
                         fin_sent: false,
                         close_stream_sent: false,
@@ -1910,8 +1714,6 @@ fn dispatch_frame(
         Frame::ResetStream(r) => {
             let sid = StreamId(r.stream_id);
             if let Some(ds) = remove_stream(g, sid) {
-                // Reset is terminal in both directions. Don't wait for
-                // event or command space before releasing the stream.
                 ds.shutdown_socket();
                 let discarded = discard_pending(g, sid);
                 ds.rx_evt_depth
@@ -1953,9 +1755,6 @@ fn dispatch_frame(
             if g.shutdown_reason == ShutdownReason::None {
                 g.shutdown_reason = ShutdownReason::PeerShutdown;
             }
-            // SessionClosed is sent to ALL streams. Use stream_id 0
-            // as a placeholder — these events don't need per-stream
-            // ordering (the session is shutting down anyway).
             let stream_dels: Vec<(StreamId, mpsc::SyncSender<StreamEvent>)> = g
                 .streams
                 .iter()
@@ -1998,8 +1797,6 @@ pub fn build_first_packet(psk: &[u8; 32]) -> Result<(SessionId, Vec<u8>), Error>
 }
 
 pub fn verify_psk(first_packet: &[u8], psk: [u8; 32]) -> Result<SessionId, Error> {
-    // NOTE: with a TCP carrier the header mask has already been removed by
-    // the carrier's recv path; the (test) sim carrier never masks.
     let header = PacketHeader::parse(first_packet)?;
     let session_id = SessionId::from_u64(header.session_id);
     let keys = crypto::derive_keys(session_id.as_bytes(), &psk);
@@ -2027,8 +1824,7 @@ mod tests {
 
     fn queue_data(g: &mut SessionInner, sid: StreamId, len: usize) {
         let ds = g.streams.get_mut(&sid).unwrap();
-        ds.send_buf.push_back((0, vec![0x5a; len]));
-        ds.send_buf_bytes = len as u64;
+        ds.send_buf.resize(len, 0x5a);
         ds.next_offset = len as u64;
     }
 
@@ -2047,10 +1843,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                packet.body.len(),
+                packet.body.len() - HEADER_LEN,
                 65535 - HEADER_LEN - crate::config::AEAD_TAG_LEN
             );
-            let (frames, _) = Frame::parse_many(&packet.body, MAX_FRAMES_PER_PACKET).unwrap();
+            let (frames, _) =
+                Frame::parse_many(&packet.body[HEADER_LEN..], MAX_FRAMES_PER_PACKET).unwrap();
             for frame in frames {
                 if let Frame::Data(d) = frame {
                     assert!(d.payload.len() <= MAX_DATA_FRAME);
@@ -2081,7 +1878,8 @@ mod tests {
         let packet = build_body_locked(&mut g, 65535, TransportMode::Balanced)
             .unwrap()
             .unwrap();
-        let (frames, _) = Frame::parse_many(&packet.body, MAX_FRAMES_PER_PACKET).unwrap();
+        let (frames, _) =
+            Frame::parse_many(&packet.body[HEADER_LEN..], MAX_FRAMES_PER_PACKET).unwrap();
         assert!(matches!(&frames[..], [Frame::Data(d)] if d.offset == 0 && d.payload.len() == 17));
         assert!(
             build_body_locked(&mut g, 65535, TransportMode::Balanced)
@@ -2102,7 +1900,8 @@ mod tests {
         let packet = build_body_locked(&mut g, 65535, TransportMode::Balanced)
             .unwrap()
             .unwrap();
-        let (frames, _) = Frame::parse_many(&packet.body, MAX_FRAMES_PER_PACKET).unwrap();
+        let (frames, _) =
+            Frame::parse_many(&packet.body[HEADER_LEN..], MAX_FRAMES_PER_PACKET).unwrap();
         assert!(matches!(&frames[..], [Frame::Data(d)] if d.offset == 17 && d.payload.len() == 15));
     }
 
