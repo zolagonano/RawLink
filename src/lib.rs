@@ -1,7 +1,7 @@
 //! RawLink v0.2.0 — a reliable, encrypted, multiplexed transport with a
 //! pluggable carrier, plus the SOCKS5/TCP-bridge proxy edges.
 //!
-//! Layer map (WHITEPAPER §4):
+//! Layer map:
 //!
 //! ```text
 //! L4   application edge      socks (client) / server (dial+bridge)

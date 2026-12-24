@@ -3,7 +3,7 @@
 //! Implements the RFC 1928 subset RawLink ships with: method `0x00`
 //! (NO-AUTH) only, command `0x01` CONNECT only, and the three address forms
 //! (IPv4 / IPv6 / domain), which map 1:1 onto the protocol's `OPEN_TCP`
-//! address sub-format (YELLOWPAPER §12). Each SOCKS5 connection becomes
+//! address sub-format. Each SOCKS5 connection becomes
 //! exactly one RawLink stream: `open_stream()` → `OPEN_TCP` → await
 //! `OPEN_TCP_RESPONSE` → reply → [`bridge::run`].
 use crate::bridge;
