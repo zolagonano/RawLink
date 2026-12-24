@@ -174,12 +174,7 @@ fn derive_stream_keys(
     )
 }
 
-/// The "host key" the server presents in DH_REPLY: 32 bytes derived
-/// deterministically from the PSK so it is STABLE across connections and
-/// restarts (a censor correlating host keys across sessions sees one
-/// long-lived key, like a real sshd). Shaped as an ssh-ed25519 public key
-/// (RFC 8652 field sizes) but not a curve point — see the limitations
-/// note in OBFUSCATION.md.
+/// Stable PSK-derived bytes in the SSH host key field.
 fn hostkey_bytes(prk: &[u8; 32]) -> [u8; 32] {
     hkdf_expand(prk, b"rawlink-obfs-ssh-v1 hostkey")
 }
@@ -518,18 +513,13 @@ pub fn client_handshake(
     if let Some(e) = early
         && e.len() >= crate::config::HEADER_LEN
     {
-        write
-            .write_frame2(
-                &e[..crate::config::HEADER_LEN],
-                &e[crate::config::HEADER_LEN..],
-            )
-            .map_err(|e| {
-                Error::Carrier(crate::error::CarrierError::new(
-                    "obfs-ssh",
-                    "early data",
-                    format!("{e}"),
-                ))
-            })?;
+        write.write_slices(&[e], false).map_err(|e| {
+            Error::Carrier(crate::error::CarrierError::new(
+                "obfs-ssh",
+                "early data",
+                format!("{e}"),
+            ))
+        })?;
     }
     Ok((read, write))
 }

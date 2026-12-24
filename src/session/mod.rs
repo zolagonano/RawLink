@@ -602,8 +602,7 @@ impl Session {
         config: Config,
     ) -> Result<Self, Error> {
         let sid = SessionId::generate();
-        let keys = crypto::derive_keys(sid.as_bytes(), &psk);
-        Self::start(carrier, keys, Role::Client, sid, config, false)
+        Self::start(carrier, psk, Role::Client, sid, config, false, None)
     }
     /// Client variant with a caller-chosen session id — required when the
     /// carrier derives its v3 header mask from the id (TCP carrier dials).
@@ -613,8 +612,7 @@ impl Session {
         config: Config,
         sid: SessionId,
     ) -> Result<Self, Error> {
-        let keys = crypto::derive_keys(sid.as_bytes(), &psk);
-        Self::start(carrier, keys, Role::Client, sid, config, false)
+        Self::start(carrier, psk, Role::Client, sid, config, false, None)
     }
     /// Client variant for early-data handshakes: the session's FIRST packet
     /// (`pn=1`, the authenticated hello Ping) was already sent inside the
@@ -626,8 +624,7 @@ impl Session {
         config: Config,
         sid: SessionId,
     ) -> Result<Self, Error> {
-        let keys = crypto::derive_keys(sid.as_bytes(), &psk);
-        Self::start(carrier, keys, Role::Client, sid, config, true)
+        Self::start(carrier, psk, Role::Client, sid, config, true, None)
     }
     pub fn accept_pre_shared<C: Carrier + 'static>(
         carrier: C,
@@ -635,16 +632,16 @@ impl Session {
         psk: [u8; 32],
         config: Config,
     ) -> Result<Self, Error> {
-        let keys = crypto::derive_keys(session_id.as_bytes(), &psk);
-        Self::start(carrier, keys, Role::Server, session_id, config, false)
+        Self::start(carrier, psk, Role::Server, session_id, config, false, None)
     }
-    fn start<C: Carrier + 'static>(
+    pub(crate) fn start<C: Carrier + 'static>(
         carrier: C,
-        keys: TrafficKeySet,
+        psk: [u8; 32],
         role: Role,
         sid: SessionId,
         config: Config,
         preamble: bool,
+        first_packet: Option<Vec<u8>>,
     ) -> Result<Self, Error> {
         config.validate()?;
         let (open_tcp_tx, open_tcp_rx) = mpsc::channel();
@@ -693,7 +690,17 @@ impl Session {
                 .push_back(Frame::Ping(PingFrame { echo: 0 }));
         }
         let carrier = Arc::new(carrier);
-        let keys = Arc::new(keys);
+        let keys = Arc::new(crypto::derive_keys(sid.as_bytes(), &psk));
+        let mut replay = ReplayWindow::new();
+        if let Some(mut packet) = first_packet {
+            handle_packet(
+                &inner,
+                sid.as_u64(),
+                keys.for_dir(role.recv_dir()),
+                &mut replay,
+                &mut packet,
+            )?;
+        }
         let recv_keys = Arc::clone(&keys);
         let session_id = sid.as_u64();
         let rc = Arc::clone(&carrier);
@@ -701,7 +708,7 @@ impl Session {
         let ra = Arc::clone(&alive);
         let j = thread::Builder::new()
             .name(format!("rl-{}", sid.as_u64()))
-            .spawn(move || recv_loop(rc, ri, ra, session_id, recv_keys, role))
+            .spawn(move || recv_loop(rc, ri, ra, session_id, recv_keys, role, replay))
             .map_err(|e| Error::Transport(format!("spawn recv: {e}")))?;
         drop(j); // detached recv thread; exits via the alive flag
         let sc = Arc::clone(&carrier);
@@ -910,9 +917,9 @@ fn recv_loop<C: Carrier>(
     session_id: u64,
     keys: Arc<TrafficKeySet>,
     role: Role,
+    mut replay: ReplayWindow,
 ) {
     let key = keys.for_dir(role.recv_dir());
-    let mut replay = ReplayWindow::new();
     loop {
         if !alive.load(std::sync::atomic::Ordering::Relaxed) {
             return;

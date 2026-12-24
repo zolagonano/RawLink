@@ -1,12 +1,7 @@
 //! RawLink server: carrier accept → two-phase admission → session → remote
 //! dial (OPEN_TCP) + bridge.
 //!
-//! Admission (YELLOWPAPER §13) bounds the server's exposure in two phases:
-//! an unauthenticated connection holds only a socket (cap 512, 5 s window
-//! to deliver an authenticatable first packet), and a real session is only
-//! constructed after the PSK is proven (cap 256). The already-consumed first
-//! packet is replayed into the session via the `PreLoadedCarrier` decorator.
-//!
+//! Authenticate the first packet before allocating a session.
 //! Serving: each `OPEN_TCP` request dials the destination in its own thread
 //! (one slow `connect()` never blocks other streams), answers with a status
 //! that maps 1:1 onto the SOCKS5 reply code, and bridges via [`bridge`].
@@ -18,7 +13,7 @@ use crate::error::Error;
 use crate::frame::OpenTcpFrame;
 use crate::session::Session;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -138,7 +133,7 @@ pub fn handle_connection<C: Carrier + 'static>(
         }
         return;
     }
-    // PSK verification — the first packet IS the handshake (YELLOWPAPER §3.5).
+    // PSK verification — the first packet IS the handshake.
     let session_id = match crate::session::verify_psk(&first, psk) {
         Ok(sid) => sid,
         Err(_) => {
@@ -163,11 +158,14 @@ pub fn handle_connection<C: Carrier + 'static>(
     }
     let _dec_a = Dec(active_counter);
 
-    let session = match Session::accept_pre_shared(
-        PreLoadedCarrier::new(carrier, first),
-        session_id,
+    let session = match Session::start(
+        carrier,
         psk,
+        crate::session::Role::Server,
+        session_id,
         config,
+        false,
+        Some(first),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -315,52 +313,5 @@ fn recv_first_packet<C: Carrier>(
             Ok(None) => thread::sleep(Duration::from_millis(2)),
             Err(e) => return Err(AdmissionError::Carrier(e)),
         }
-    }
-}
-
-/// A `Carrier` decorator whose `recv()` returns the one stored packet
-/// exactly once before delegating — making the admission-time first-packet
-/// read invisible to the session layer above.
-struct PreLoadedCarrier<C: Carrier> {
-    inner: C,
-    first: Mutex<Option<Vec<u8>>>,
-    addr: C::Address,
-}
-impl<C: Carrier> PreLoadedCarrier<C> {
-    fn new(inner: C, first_bytes: Vec<u8>) -> Self {
-        let addr = inner.local_addr();
-        Self {
-            inner,
-            first: Mutex::new(Some(first_bytes)),
-            addr,
-        }
-    }
-}
-impl<C: Carrier> Carrier for PreLoadedCarrier<C> {
-    type Address = C::Address;
-    fn send(&self, dst: Self::Address, pkt: &[u8]) -> Result<(), Error> {
-        self.inner.send(dst, pkt)
-    }
-    fn recv(&self) -> Result<Option<(Self::Address, Vec<u8>)>, Error> {
-        let mut first = self.first.lock().unwrap();
-        if let Some(bytes) = first.take() {
-            return Ok(Some((self.addr.clone(), bytes)));
-        }
-        drop(first);
-        self.inner.recv()
-    }
-    fn mtu(&self) -> usize {
-        self.inner.mtu()
-    }
-    fn send_mtu(&self) -> usize {
-        self.inner.send_mtu()
-    }
-    fn local_addr(&self) -> Self::Address {
-        self.addr.clone()
-    }
-    // Forward the writer-idle tick — dummy (cover) frames and coalescing
-    // tail flushes happen on the writer thread.
-    fn idle_tick(&self) -> Result<(), Error> {
-        self.inner.idle_tick()
     }
 }

@@ -24,16 +24,6 @@ const WRITE_BUF: usize = 65537;
 /// Room for a complete maximum-size frame, including the length prefix.
 const RECV_CHUNK: usize = TCP_MTU + 2;
 
-fn tune_socket(s: &TcpStream) {
-    // SOCKET BUFFERS: deliberately NOT set. Explicit SO_RCVBUF/SO_SNDBUF is
-    // silently clamped to net.core.rmem_max/wmem_max on stock kernels AND
-    // locks the buffer, disabling TCP autotuning — a clamped receive window
-    // collapses multi-stream throughput. The kernel's autotuning adapts to
-    // the real path and is strictly better. TCP_NODELAY (set by the caller)
-    // plus autotuning is the correct combination for a tunnel like this.
-    let _ = s;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TcpAddr(pub SocketAddr);
 impl CarrierAddress for TcpAddr {}
@@ -121,39 +111,58 @@ impl RecvMask {
     }
 }
 
-/// Read half of the underlying byte stream. `Plain` is the historical
-/// path (unchanged semantics); `Obfs` decodes masked frames and
-/// yields the SAME `[u16 len][packet]` byte stream to the ReadBuffer, so
-/// everything above this layer is identical in all modes.
-pub(crate) enum StreamReadHalf {
-    Plain(TcpStream, RecvMask),
+enum StreamReadHalf {
+    Plain(TcpStream, RecvMask, ReadBuffer),
     Obfs(Box<obfs::ObfReadHalf>, RecvMask),
 }
 impl StreamReadHalf {
     fn socket(&self) -> &TcpStream {
         match self {
-            Self::Plain(s, _) => s,
+            Self::Plain(s, ..) => s,
             Self::Obfs(o, _) => o.socket(),
         }
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s, _) => s.read(buf),
-            Self::Obfs(o, _) => o.read(buf),
+    fn read_packet(&mut self, mtu: usize) -> Result<Option<Vec<u8>>, Error> {
+        let (packet, mask) = match self {
+            Self::Obfs(o, m) => (o.read_packet(mtu)?, m),
+            Self::Plain(s, m, rb) => loop {
+                if let Some(pkt) = rb.take_packet(mtu)? {
+                    break (Some(pkt), m);
+                }
+                use std::io::ErrorKind;
+                match s.read(rb.read_space()) {
+                    Ok(0) => {
+                        return Err(Error::Carrier(CarrierError::new(
+                            "tcp",
+                            "read",
+                            "EOF: peer closed connection",
+                        )));
+                    }
+                    Ok(n) => rb.end += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        return Err(Error::Carrier(CarrierError::new(
+                            "tcp",
+                            "read",
+                            e.to_string(),
+                        )));
+                    }
+                }
+            },
+        };
+        let Some(mut pkt) = packet else {
+            return Ok(None);
+        };
+        if let Some(header) = pkt.get_mut(..crate::config::HEADER_LEN) {
+            mask.apply(header);
         }
-    }
-    /// Unmask one extracted packet header.
-    fn unmask(&mut self, header: &mut [u8]) {
-        match self {
-            Self::Plain(_, m) | Self::Obfs(_, m) => m.apply(header),
-        }
+        Ok(Some(pkt))
     }
 }
-
-/// Write half. `Plain` writes the historical `[u16 len][pkt]` framing;
-/// `Obfs` replaces it on the wire with masked framing and re-adds the
-/// prefix on the receive side.
 pub(crate) enum StreamWriteHalf {
     Plain(TcpStream, SendMask, Option<Arc<UploadPacer>>),
     Obfs(Box<obfs::ObfWriteHalf>, SendMask),
@@ -188,7 +197,7 @@ impl StreamWriteHalf {
                 if let Err(e) = mask.apply(&mut hdr) {
                     return Err(io_error(e));
                 }
-                o.write_frame2(&hdr, &pkt[crate::config::HEADER_LEN..])
+                o.write_slices(&[&hdr, &pkt[crate::config::HEADER_LEN..]], false)
             }
         }
     }
@@ -217,7 +226,6 @@ pub struct TcpCarrier {
     remote: TcpAddr,
     mtu: usize,
     send_mtu: std::sync::atomic::AtomicUsize,
-    read_buf: Mutex<ReadBuffer>,
     eof: std::sync::atomic::AtomicBool,
 }
 
@@ -339,7 +347,6 @@ fn self_from_connected(
     // Deep kernel buffers FIRST — the whole pipeline's throughput
     // depends on how much data can be in flight while the receiver's
     // event loop is between polls.
-    tune_socket(&s);
     // ---- header masks ----
     let (send_mask, recv_mask) = match client_sid {
         Some(sid) => (
@@ -365,7 +372,7 @@ fn self_from_connected(
                 .try_clone()
                 .map_err(|e| Error::Carrier(CarrierError::new("tcp", "clone", format!("{e}"))))?;
             (
-                StreamReadHalf::Plain(s, recv_mask),
+                StreamReadHalf::Plain(s, recv_mask, ReadBuffer::new()),
                 StreamWriteHalf::Plain(write_stream, send_mask, None),
             )
         }
@@ -416,7 +423,6 @@ fn self_from_connected(
         remote: TcpAddr(remote),
         mtu: TCP_MTU,
         send_mtu: std::sync::atomic::AtomicUsize::new(TCP_MTU),
-        read_buf: Mutex::new(ReadBuffer::new()),
         eof: std::sync::atomic::AtomicBool::new(false),
     })
 }
@@ -453,56 +459,13 @@ impl Carrier for TcpCarrier {
                 "EOF: peer closed connection",
             )));
         }
-        let mut rb = self.read_buf.lock().unwrap();
-        loop {
-            if let Some(mut pkt) = rb.take_packet(self.mtu)? {
-                // Unmask the packet header (position-based, see mask.rs).
-                if pkt.len() >= crate::config::HEADER_LEN {
-                    self.read_stream
-                        .lock()
-                        .unwrap()
-                        .unmask(&mut pkt[..crate::config::HEADER_LEN]);
-                }
-                return Ok(Some((self.remote, pkt)));
-            }
-            // Use read_stream (separate from write_stream) so the
-            // writer's write_all doesn't block us.
-            let read_res = self.read_stream.lock().unwrap().read(rb.read_space());
-            match read_res {
-                Ok(0) => {
-                    self.mark_eof();
-                    return Err(Error::Carrier(CarrierError::new(
-                        "tcp",
-                        "read",
-                        "EOF: peer closed connection",
-                    )));
-                }
-                Ok(n) => rb.end += n,
-                Err(e) => match e.kind() {
-                    std::io::ErrorKind::Interrupted => continue,
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-                        return Ok(None);
-                    }
-                    std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected => {
-                        return Err(Error::Carrier(CarrierError::new(
-                            "tcp",
-                            "read",
-                            format!("{e}"),
-                        )));
-                    }
-                    _ => {
-                        return Err(Error::Carrier(CarrierError::new(
-                            "tcp",
-                            "read",
-                            format!("{e}"),
-                        )));
-                    }
-                },
-            }
-        }
+        let packet = self
+            .read_stream
+            .lock()
+            .unwrap()
+            .read_packet(self.mtu)
+            .inspect_err(|_| self.mark_eof())?;
+        Ok(packet.map(|pkt| (self.remote, pkt)))
     }
     fn mtu(&self) -> usize {
         self.mtu
@@ -514,16 +477,6 @@ impl Carrier for TcpCarrier {
         self.local
     }
 
-    /// Writer-idle tick (~every 100ms with an empty send queue): dummy cover
-    /// frames + coalescing tail flush, on the WRITER thread where blocking
-    /// is safe. Runs under the full write lock — the only competitors are
-    /// send() on this same thread, so the lock is uncontended.
-    ///
-    /// (The recv thread performs NO socket writes, by design: a blocked
-    /// recv thread stops reading, which under bidirectional backpressure
-    /// deadlocks both peers — the class the separate read/write mutexes
-    /// exist to prevent. A writer blocking on write_all is ordinary TCP
-    /// backpressure and is safe.)
     fn idle_tick(&self) -> Result<(), Error> {
         let started = Instant::now();
         let result = self.write_stream.lock().unwrap().maybe_send_dummy();
