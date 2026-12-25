@@ -481,7 +481,7 @@ pub fn verify_psk(first_packet: &[u8], psk: [u8; 32]) -> Result<SessionId, Error
 mod tests {
     use super::*;
     use super::{
-        driver::{dispatch_frame, drain_stream_commands},
+        driver::{DROPPED_STALL_TIMEOUT, dispatch_frame, drain_stream_commands},
         packer::build_body_locked,
     };
     use crate::carrier::{LossPattern, SimCarrier, SimConfig};
@@ -629,7 +629,23 @@ mod tests {
         }
         drop(stream);
         drain_stream_commands(&session.inner);
-        assert!(!session.inner.lock().unwrap().streams.contains_key(&sid));
+        {
+            let mut g = session.inner.lock().unwrap();
+            assert!(g.streams.contains_key(&sid));
+            assert!(!g.outgoing.iter().any(|f| matches!(
+                f,
+                Frame::ResetStream(r) if r.stream_id == sid.0
+            )));
+            g.streams.get_mut(&sid).unwrap().credit_stalled_since =
+                Some(Instant::now() - DROPPED_STALL_TIMEOUT);
+        }
+        drain_stream_commands(&session.inner);
+        let g = session.inner.lock().unwrap();
+        assert!(!g.streams.contains_key(&sid));
+        assert!(g.outgoing.iter().any(|f| matches!(
+            f,
+            Frame::ResetStream(r) if r.stream_id == sid.0
+        )));
     }
 
     #[test]

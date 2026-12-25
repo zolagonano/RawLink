@@ -194,13 +194,20 @@ fn signature_bytes(prk: &[u8; 32], q_c: &[u8; 32], f: &[u8; 32]) -> [u8; 64] {
     out
 }
 
-fn contains_ct(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).fold(false, |found, window| {
-        found | bool::from(window.ct_eq(needle))
-    })
+fn hostkey_blob(prk: &[u8; 32]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(4 + 11 + 4 + 32);
+    push_name_list(&mut blob, "ssh-ed25519");
+    blob.extend_from_slice(&32u32.to_be_bytes());
+    blob.extend_from_slice(&hostkey_bytes(prk));
+    blob
+}
+
+fn signature_blob(prk: &[u8; 32], q_c: &[u8; 32], f: &[u8; 32]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(4 + 11 + 4 + 64);
+    push_name_list(&mut blob, "ssh-ed25519");
+    blob.extend_from_slice(&64u32.to_be_bytes());
+    blob.extend_from_slice(&signature_bytes(prk, q_c, f));
+    blob
 }
 
 fn verify_peer_identity(
@@ -210,9 +217,9 @@ fn verify_peer_identity(
     k_s: &[u8],
     sig: &[u8],
 ) -> Result<(), Error> {
-    let hostkey_ok = contains_ct(k_s, &hostkey_bytes(prk));
-    let signature_ok = contains_ct(sig, &signature_bytes(prk, q_c, f));
-    if !hostkey_ok || !signature_ok {
+    let verified = bool::from(k_s.ct_eq(&hostkey_blob(prk)))
+        && bool::from(sig.ct_eq(&signature_blob(prk, q_c, f)));
+    if !verified {
         return Err(Error::Auth("obfs-ssh: peer identity mismatch".into()));
     }
     Ok(())
@@ -319,16 +326,8 @@ fn dh_init_payload(q_c: &[u8; 32]) -> Vec<u8> {
 /// `f` is the server's fresh random; `sig` is an ssh-ed25519-shaped
 /// signature blob (algorithm name + 64 keyed-random bytes).
 fn dh_reply_payload(prk: &[u8; 32], q_c: &[u8; 32], f: &[u8; 32]) -> Vec<u8> {
-    let hk = hostkey_bytes(prk);
-    let sig = signature_bytes(prk, q_c, f);
-    let mut k_s = Vec::with_capacity(4 + 11 + 4 + 32);
-    push_name_list(&mut k_s, "ssh-ed25519");
-    k_s.extend_from_slice(&32u32.to_be_bytes());
-    k_s.extend_from_slice(&hk);
-    let mut sig_blob = Vec::with_capacity(4 + 11 + 4 + 64);
-    push_name_list(&mut sig_blob, "ssh-ed25519");
-    sig_blob.extend_from_slice(&64u32.to_be_bytes());
-    sig_blob.extend_from_slice(&sig);
+    let k_s = hostkey_blob(prk);
+    let sig_blob = signature_blob(prk, q_c, f);
     let mut p = Vec::with_capacity(1 + (4 + 51) + (4 + 32) + (4 + 83));
     p.push(MSG_KEX_DH_REPLY);
     p.extend_from_slice(&(k_s.len() as u32).to_be_bytes());

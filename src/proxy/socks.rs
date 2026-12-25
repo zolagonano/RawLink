@@ -27,12 +27,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const TUNNEL_WAIT: Duration = Duration::from_secs(5);
 
 fn retryable_setup_error(session_alive: bool, error: &Error) -> bool {
-    !session_alive
-        || matches!(
-            error,
-            Error::Application(msg)
-                if msg.contains("closed") || msg.contains("no live tunnel")
-        )
+    !session_alive || matches!(error, Error::Application(msg) if msg.contains("closed"))
 }
 
 /// A parsed SOCKS5 CONNECT request, in OPEN_TCP wire form.
@@ -228,7 +223,7 @@ mod tests {
             true,
             &Error::Timeout("timed out".into())
         ));
-        assert!(retryable_setup_error(
+        assert!(!retryable_setup_error(
             true,
             &Error::Application("no live tunnel to server".into())
         ));

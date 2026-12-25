@@ -307,6 +307,13 @@ fn run_server(args: ServerArgs) -> i32 {
     let pending = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let active = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
+    struct PendingGuard<'a>(&'a Arc<std::sync::atomic::AtomicU32>);
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     loop {
         let (stream, remote) = match listener.accept_raw() {
             Ok(x) => x,
@@ -337,14 +344,15 @@ fn run_server(args: ServerArgs) -> i32 {
         let spawned = thread::Builder::new()
             .name(format!("rl-srv-{peer}"))
             .spawn(move || {
+                let pending_guard = PendingGuard(&p);
                 let carrier = match l.handshake(stream, remote) {
                     Ok(c) => c,
                     Err(e) => {
-                        p.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         log::debug!("handshake from {peer}: {e}");
                         return;
                     }
                 };
+                drop(pending_guard);
                 rawlink::server::handle_connection(carrier, peer, psk_copy, config_clone, &p, &a)
             });
         if let Err(e) = spawned {

@@ -89,7 +89,7 @@ fn bind(use_obfs: bool) -> (TcpListenerCarrier, std::net::SocketAddr) {
 }
 
 #[test]
-fn stalled_drop_resets_download_but_preserves_sibling_in_all_wire_modes() {
+fn slow_download_preserves_sibling_and_resumes_in_all_wire_modes() {
     use rawlink::ObfsMode;
     use rawlink::session::{MAX_DATA_FRAME, STREAM_RECV_WINDOW};
     use std::sync::Arc;
@@ -129,13 +129,10 @@ fn stalled_drop_resets_download_but_preserves_sibling_in_all_wire_modes() {
         slow.open_tcp(1, vec![127, 0, 0, 1], 80).unwrap();
         let (source, _) = server.accept_open_tcp().unwrap();
         let producer = thread::spawn(move || {
-            let data = vec![0xa5; MAX_DATA_FRAME];
             for _ in 0..(2 * STREAM_RECV_WINDOW as usize / MAX_DATA_FRAME) {
-                if source.write(&data).is_err() {
-                    return;
-                }
+                source.write(&vec![0xa5; MAX_DATA_FRAME]).unwrap();
             }
-            let _ = source.close();
+            source.close().unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while client.stats().bytes_recv < STREAM_RECV_WINDOW {
@@ -176,27 +173,20 @@ fn stalled_drop_resets_download_but_preserves_sibling_in_all_wire_modes() {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut total = 0;
-            let mut reset = false;
             loop {
-                match slow.read() {
-                    Ok(data) if data.is_empty() => break,
-                    Ok(data) => {
-                        assert!(data.iter().all(|&b| b == 0xa5));
-                        total += data.len();
-                    }
-                    Err(e) => {
-                        assert!(matches!(e, rawlink::error::Error::Application(_)));
-                        reset = true;
-                        break;
-                    }
+                let data = slow.read().unwrap();
+                if data.is_empty() {
+                    break;
                 }
+                assert!(data.iter().all(|&b| b == 0xa5));
+                total += data.len();
             }
-            tx.send((total, reset)).unwrap();
+            tx.send(total).unwrap();
         });
-        let (total, reset) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(reset);
-        assert!(total >= STREAM_RECV_WINDOW as usize);
-        assert!(total <= 2 * STREAM_RECV_WINDOW as usize);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            2 * STREAM_RECV_WINDOW as usize
+        );
         producer.join().unwrap();
         assert!(client.is_alive() && server.is_alive());
     }

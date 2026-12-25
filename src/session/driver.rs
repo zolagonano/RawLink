@@ -10,6 +10,7 @@ pub(super) fn jittered_ping_interval() -> Duration {
     Duration::from_millis(lo + (rand::RngCore::next_u64(&mut rand::rng()) % (hi - lo + 1)))
 }
 const PONG_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DROPPED_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SEND_IDLE_TICK: Duration = Duration::from_millis(100);
 
@@ -290,6 +291,7 @@ pub(super) fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
     let SessionInner {
         streams, outgoing, ..
     } = &mut *g;
+    let now = Instant::now();
     streams.retain(|sid, ds| {
         let peer_finished = {
             let mut recv = ds.recv.0.lock().unwrap();
@@ -304,16 +306,20 @@ pub(super) fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
             }
             recv.status != RecvStatus::Open
         };
-        if ds.dropped.load(std::sync::atomic::Ordering::Acquire)
-            && !ds.send_buf.is_empty()
-            && ds.send_offset >= ds.send_limit
-        {
-            outgoing.push_back(Frame::ResetStream(ResetStreamFrame {
-                stream_id: sid.0,
-                code: 0,
-                final_offset: ds.next_offset,
-            }));
-            return false;
+        if !ds.send_buf.is_empty() && ds.send_offset >= ds.send_limit {
+            let stalled_since = *ds.credit_stalled_since.get_or_insert(now);
+            if ds.dropped.load(std::sync::atomic::Ordering::Acquire)
+                && now.duration_since(stalled_since) >= DROPPED_STALL_TIMEOUT
+            {
+                outgoing.push_back(Frame::ResetStream(ResetStreamFrame {
+                    stream_id: sid.0,
+                    code: 0,
+                    final_offset: ds.next_offset,
+                }));
+                return false;
+            }
+        } else {
+            ds.credit_stalled_since = None;
         }
         while (ds.send_buf.len() as u64) < send_window {
             match ds.rx_cmd.try_recv() {
@@ -431,6 +437,9 @@ pub(super) fn dispatch_frame(g: &mut SessionInner, frame: Frame) -> bool {
     match frame {
         Frame::MaxStreamData(update) => {
             if let Some(ds) = g.streams.get_mut(&StreamId(update.stream_id)) {
+                if update.limit > ds.send_limit {
+                    ds.credit_stalled_since = None;
+                }
                 ds.send_limit = ds.send_limit.max(update.limit);
                 g.outgoing_added = true; // Wake sender blocked on stream credit.
             }

@@ -89,9 +89,9 @@ fn dial_status(kind: std::io::ErrorKind) -> u8 {
 ///
 /// `pending_counter` / `active_counter` are the process-wide admission
 /// caps' backing counters (see [`MAX_PENDING`] / [`MAX_SESSIONS`]) — the
-/// accept loop creates them once and passes references in. The caller must
-/// reserve one pending slot before invoking this; the guards here release
-/// it once the first packet authenticates or on any early return.
+/// accept loop creates them once and passes references in. Each call reserves
+/// one pending slot; the guards release it once the first packet authenticates
+/// or on any early return.
 pub fn handle_connection<C: Carrier + 'static>(
     carrier: C,
     peer: String,
@@ -106,6 +106,7 @@ pub fn handle_connection<C: Carrier + 'static>(
             self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    pending_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dec_p = Dec(pending_counter);
     let accepted_at = Instant::now();
 
