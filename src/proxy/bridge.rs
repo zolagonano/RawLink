@@ -13,7 +13,7 @@
 //!
 //! Half-close rule (protocol-critical): after `s2` sees the peer's FIN we do
 //! NOT close the stream — the peer's FIN only closed its *send* side; the
-//! local app may still have data to send (YELLOWPAPER §12.4, invariant I11).
+//! local app may still have data to send.
 //! EOF on the local read side sends our FIN. A socket error aborts both
 //! directions; a reset shuts down the local socket to wake both pumps.
 //!
@@ -30,10 +30,6 @@ use std::time::Duration;
 /// Socket read timeout on the local socket — lets the app→stream pump
 /// observe session death (alive flag) instead of blocking forever.
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
-/// Read chunk for the app→stream pump. 64 KiB: big enough that one chunk
-/// fills a max-size carrier packet on its own (fewer channel hops, fewer
-/// frames, fewer splits than the old 16 KiB) while still giving the pump
-/// fine-grained backpressure granularity against a fast app.
 const CHUNK: usize = 65536;
 
 /// Bridge `local` ↔ `stream`, preserving half-closes.

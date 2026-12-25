@@ -34,10 +34,9 @@
 //! thread (under the read mutex).
 
 use crate::crypto::Direction;
+use crate::crypto::{hkdf_expand, hmac_sha256};
 use chacha20::{Key as ChachaKey, XChaCha20, XNonce};
 use cipher::{KeyIvInit, StreamCipher};
-use hkdf::Hkdf;
-use sha2::Sha256;
 
 /// Masked header length == `config::HEADER_LEN`.
 pub const MASKED_HEADER_LEN: usize = 17;
@@ -65,12 +64,9 @@ fn derive(psk: &[u8; 32], sid: Option<&[u8; 8]>, dir: Direction) -> XChaCha20 {
             b"rawlink-v6/session",
         ),
     };
-    let h = Hkdf::<Sha256>::new(Some(salt), &ikm);
-    let mut key = [0u8; 32];
-    let mut nonce = [0u8; 24];
-    h.expand(key_label, &mut key).expect("hkdf expand key");
-    h.expand(nonce_label, &mut nonce)
-        .expect("hkdf expand nonce");
+    let prk = hmac_sha256(salt, &[&ikm]);
+    let key = hkdf_expand::<32>(&prk, key_label);
+    let nonce = hkdf_expand::<24>(&prk, nonce_label);
     XChaCha20::new(ChachaKey::from_slice(&key), XNonce::from_slice(&nonce))
 }
 

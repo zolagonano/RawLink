@@ -43,20 +43,12 @@ struct ClientArgs {
     /// RawLink server address (the tunnel's other end).
     #[arg(long)]
     server: String,
-    /// 32-byte pre-shared key, 64 hex chars.
-    #[arg(long)]
-    psk: Option<String>,
-    #[arg(long, default_value = "balanced")]
-    mode: String,
+    #[command(flatten)]
+    common: CommonArgs,
     /// Maximum concurrent SOCKS5 connections. Each holds 2 file descriptors
     /// for its lifetime; the default stays under the common 1024 ulimit.
     #[arg(long, default_value_t = 256)]
     max_conn: u32,
-    /// Per-tunnel stream cap. When every tunnel approaches this limit the
-    /// client AUTOMATICALLY dials more tunnels (up to --max-tunnels) and
-    /// spreads new connections across them, instead of rejecting streams.
-    #[arg(long, default_value_t = 256)]
-    max_streams: u32,
     /// Maximum parallel tunnels to the server (auto scale-out cap).
     /// 1 = single tunnel.
     #[arg(long, default_value_t = 4)]
@@ -65,6 +57,28 @@ struct ClientArgs {
     /// 50000, 50K, 50KiB, 1M. Default off. Start below your usable uplink.
     #[arg(long, default_value = "off")]
     upload_rate: String,
+}
+
+#[derive(clap::Args)]
+struct ServerArgs {
+    /// Listen address for RawLink carrier connections.
+    #[arg(long, default_value = "127.0.0.1:6123")]
+    listen: String,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+#[derive(clap::Args)]
+struct CommonArgs {
+    /// 32-byte pre-shared key, 64 hex chars.
+    #[arg(long)]
+    psk: Option<String>,
+    #[arg(long, default_value = "balanced")]
+    mode: String,
+    /// Per-tunnel stream cap. When every tunnel approaches this limit the
+    /// client AUTOMATICALLY dials more tunnels (up to --max-tunnels) and
+    /// spreads new connections across them, instead of rejecting streams.
+    #[arg(long, default_value_t = 256)]
+    max_streams: u32,
     /// Obfuscation layer (MUST match the server). Values:
     ///   rand — high-entropy masking (wire looks like uniform random)
     ///   ssh  — OpenSSH mimicry (looks like an ordinary ssh session)
@@ -73,43 +87,6 @@ struct ClientArgs {
     obfs: Option<String>,
     /// SSH identification string both ends present in obfs ssh mode
     /// (without CRLF). Match an ordinary deployment on your network.
-    #[arg(long, default_value = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5")]
-    ssh_banner: String,
-    /// Max random padding per frame in bytes (0-127, default 64).
-    #[arg(long, default_value_t = 64)]
-    obfs_padding: u8,
-    /// Idle interval before a dummy (cover) frame is sent, "min-max" in ms.
-    /// Use "off" to disable dummy traffic.
-    #[arg(long, default_value = "700-2200")]
-    obfs_dummy: String,
-    /// Max dummy frame payload in bytes (0-8192, default 384).
-    #[arg(long, default_value_t = 384)]
-    obfs_dummy_size: u16,
-}
-
-#[derive(clap::Args)]
-struct ServerArgs {
-    /// Listen address for RawLink carrier connections.
-    #[arg(long, default_value = "127.0.0.1:6123")]
-    listen: String,
-    /// 32-byte pre-shared key, 64 hex chars.
-    #[arg(long)]
-    psk: Option<String>,
-    #[arg(long, default_value = "balanced")]
-    mode: String,
-    /// Per-tunnel (per-session) stream cap. Clients auto-scale out to more
-    /// tunnels before hitting this.
-    #[arg(long, default_value_t = 256)]
-    max_streams: u32,
-    /// Obfuscation layer (MUST match the client). Values:
-    ///   rand | ssh | off (plain). Connections that fail the obfs
-    ///   handshake get the mode's probe response (rand: 40 random bytes;
-    ///   ssh: an sshd-style banner+KEXINIT then close) and are closed.
-    #[arg(long, num_args = 0..=1, default_missing_value = "rand")]
-    obfs: Option<String>,
-    /// SSH identification string both ends present in obfs ssh mode
-    /// (without CRLF). The server sends it + KEXINIT immediately on
-    /// accept, exactly like sshd.
     #[arg(long, default_value = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5")]
     ssh_banner: String,
     /// Max random padding per frame in bytes (0-127, default 64).
@@ -207,37 +184,6 @@ fn parse_upload_rate(value: &str) -> Result<Option<NonZeroU64>, String> {
         })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn upload_rate_units_and_validation() {
-        assert_eq!(parse_upload_rate("off").unwrap(), None);
-        for (value, expected) in [
-            ("50000", 50_000),
-            ("50K", 50_000),
-            ("50KB", 50_000),
-            ("50KiB", 51_200),
-            ("1M", 1_000_000),
-            ("1MiB", 1_048_576),
-        ] {
-            assert_eq!(parse_upload_rate(value).unwrap().unwrap().get(), expected);
-        }
-        for value in [
-            "0",
-            "0K",
-            "-1",
-            "",
-            "50Mbps",
-            "1.5M",
-            "18446744073709551615M",
-        ] {
-            assert!(parse_upload_rate(value).is_err(), "accepted {value:?}");
-        }
-    }
-}
-
 fn build_config(mode: &str, max_streams: u32) -> Config {
     if max_streams == 0 {
         eprintln!("--max-streams must be > 0");
@@ -250,15 +196,14 @@ fn build_config(mode: &str, max_streams: u32) -> Config {
     }
 }
 
-/// Parse `--obfs-dummy "min-max"` (ms) or "off".
-fn build_obfs_mode(
-    obfs: &Option<String>,
-    padding: u8,
-    dummy: &str,
-    dummy_size: u16,
-    ssh_banner: &str,
-) -> Result<Option<rawlink::ObfsMode>, String> {
-    let Some(obfs) = obfs else { return Ok(None) };
+fn build_obfs_mode(args: &CommonArgs) -> Result<Option<rawlink::ObfsMode>, String> {
+    let Some(obfs) = &args.obfs else {
+        return Ok(None);
+    };
+    let padding = args.obfs_padding;
+    let dummy = &args.obfs_dummy;
+    let dummy_size = args.obfs_dummy_size;
+    let ssh_banner = &args.ssh_banner;
     let mode = obfs.to_ascii_lowercase();
     if mode.is_empty() || mode == "off" || mode == "none" {
         return Ok(None);
@@ -320,15 +265,9 @@ fn parse_addr(s: &str, what: &str) -> SocketAddr {
 // ---------------------------------------------------------------------------
 
 fn run_server(args: ServerArgs) -> i32 {
-    let psk = parse_psk(&args.psk);
-    let config = build_config(&args.mode, args.max_streams);
-    let obfs = match build_obfs_mode(
-        &args.obfs,
-        args.obfs_padding,
-        &args.obfs_dummy,
-        args.obfs_dummy_size,
-        &args.ssh_banner,
-    ) {
+    let psk = parse_psk(&args.common.psk);
+    let config = build_config(&args.common.mode, args.common.max_streams);
+    let obfs = match build_obfs_mode(&args.common) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{e}");
@@ -352,7 +291,7 @@ fn run_server(args: ServerArgs) -> i32 {
         Some(rawlink::ObfsMode::Ssh(_)) => log::info!(
             "RawLink server listening on {} (tcp carrier, obfs=ssh '{}')",
             listener.local_addr(),
-            args.ssh_banner
+            args.common.ssh_banner
         ),
         Some(_) => log::info!(
             "RawLink server listening on {} (tcp carrier, obfuscation ON)",
@@ -414,15 +353,9 @@ fn run_client(args: ClientArgs) -> i32 {
             return 2;
         }
     };
-    let psk = parse_psk(&args.psk);
-    let config = build_config(&args.mode, args.max_streams);
-    let obfs = match build_obfs_mode(
-        &args.obfs,
-        args.obfs_padding,
-        &args.obfs_dummy,
-        args.obfs_dummy_size,
-        &args.ssh_banner,
-    ) {
+    let psk = parse_psk(&args.common.psk);
+    let config = build_config(&args.common.mode, args.common.max_streams);
+    let obfs = match build_obfs_mode(&args.common) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{e}");
@@ -459,7 +392,7 @@ fn run_client(args: ClientArgs) -> i32 {
     log::info!(
         "tunnel set: max {} tunnel(s) x {} streams each (auto scale-out)",
         args.max_tunnels.max(1),
-        args.max_streams
+        args.common.max_streams
     );
 
     // Load shed: each SOCKS5 connection holds 2 fds for its whole lifetime.
@@ -515,4 +448,35 @@ fn run_client(args: ClientArgs) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_rate_units_and_validation() {
+        assert_eq!(parse_upload_rate("off").unwrap(), None);
+        for (value, expected) in [
+            ("50000", 50_000),
+            ("50K", 50_000),
+            ("50KB", 50_000),
+            ("50KiB", 51_200),
+            ("1M", 1_000_000),
+            ("1MiB", 1_048_576),
+        ] {
+            assert_eq!(parse_upload_rate(value).unwrap().unwrap().get(), expected);
+        }
+        for value in [
+            "0",
+            "0K",
+            "-1",
+            "",
+            "50Mbps",
+            "1.5M",
+            "18446744073709551615M",
+        ] {
+            assert!(parse_upload_rate(value).is_err(), "accepted {value:?}");
+        }
+    }
 }

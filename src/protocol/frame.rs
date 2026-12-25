@@ -87,6 +87,12 @@ pub struct MaxStreamDataFrame {
 pub const PING_PAD_MAX: usize = 48;
 
 impl Frame {
+    pub(crate) fn encode_data_header(out: &mut Vec<u8>, id: u32, offset: u64, len: usize) {
+        out.push(0x03);
+        out.extend_from_slice(&((12 + len) as u16).to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
     /// Exact encoded wire length (3-byte header + body). Pure arithmetic —
     /// lets the packet builder do fit checks without allocating/encoding.
     ///
@@ -123,10 +129,7 @@ impl Frame {
                 out.extend_from_slice(&f.limit.to_le_bytes());
             }
             Self::Data(f) => {
-                out.push(0x03);
-                out.extend_from_slice(&((12 + f.payload.len()) as u16).to_le_bytes());
-                out.extend_from_slice(&f.stream_id.to_le_bytes());
-                out.extend_from_slice(&f.offset.to_le_bytes());
+                Self::encode_data_header(out, f.stream_id, f.offset, f.payload.len());
                 out.extend_from_slice(&f.payload);
             }
             Self::OpenStream(f) => {
