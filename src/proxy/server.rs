@@ -58,6 +58,7 @@ pub fn dial_with_timeout(dest: &str) -> std::io::Result<TcpStream> {
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(s) => {
                 s.set_nodelay(true).ok();
+                s.set_write_timeout(Some(Duration::from_secs(30))).ok();
                 return Ok(s);
             }
             Err(e) => last = Some(e),
@@ -88,8 +89,9 @@ fn dial_status(kind: std::io::ErrorKind) -> u8 {
 ///
 /// `pending_counter` / `active_counter` are the process-wide admission
 /// caps' backing counters (see [`MAX_PENDING`] / [`MAX_SESSIONS`]) — the
-/// accept loop creates them once and passes references in; RAII guards
-/// prevent leaks on every early return.
+/// accept loop creates them once and passes references in. The caller must
+/// reserve one pending slot before invoking this; the guards here release
+/// it once the first packet authenticates or on any early return.
 pub fn handle_connection<C: Carrier + 'static>(
     carrier: C,
     peer: String,
@@ -104,8 +106,7 @@ pub fn handle_connection<C: Carrier + 'static>(
             self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    let _dec_p = Dec(pending_counter);
-    pending_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dec_p = Dec(pending_counter);
     let accepted_at = Instant::now();
 
     // ---- Phase A: unauthenticated — wait (bounded) for the first packet. ----
@@ -146,6 +147,7 @@ pub fn handle_connection<C: Carrier + 'static>(
             return;
         }
     };
+    drop(dec_p);
 
     // ---- Phase B: authenticated — session slot, then the real session. ----
     // fetch_add avoids the check-then-increment race that could overshoot
@@ -313,5 +315,22 @@ fn recv_first_packet<C: Carrier>(
             Ok(None) => thread::sleep(Duration::from_millis(2)),
             Err(e) => return Err(AdmissionError::Carrier(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_socket_has_a_write_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = dial_with_timeout(&addr.to_string()).unwrap();
+        let _peer = listener.accept().unwrap();
+        assert_eq!(
+            socket.write_timeout().unwrap(),
+            Some(Duration::from_secs(30))
+        );
     }
 }

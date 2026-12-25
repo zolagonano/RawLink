@@ -29,6 +29,7 @@ pub const MAX_DATA_FRAME: usize = 16384;
 pub const STREAM_RECV_WINDOW: u64 = 4 << 20;
 
 const OPEN_TCP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const SUSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -255,13 +256,15 @@ impl Session {
         let keys = Arc::new(crypto::derive_keys(sid.as_bytes(), &psk));
         let mut replay = ReplayWindow::new();
         if let Some(mut packet) = first_packet {
-            handle_packet(
+            if handle_packet(
                 &inner,
                 sid.as_u64(),
                 keys.for_dir(role.recv_dir()),
                 &mut replay,
                 &mut packet,
-            )?;
+            )? {
+                return Err(Error::Application("session closed".into()));
+            }
         }
         let recv_keys = Arc::clone(&keys);
         let session_id = sid.as_u64();
@@ -336,6 +339,31 @@ impl Session {
     }
     pub fn is_alive(&self) -> bool {
         self.alive.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn wait_ready(&self, timeout: Duration) -> Result<(), Error> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.is_alive() {
+                return Err(Error::Application("session closed".into()));
+            }
+            if self.inner.lock().unwrap().stats.packets_recv > 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Timeout("session readiness timed out".into()));
+            }
+            thread::sleep(Duration::from_millis(5).min(deadline.duration_since(now)));
+        }
+    }
+    pub fn is_suspect(&self) -> bool {
+        self.is_alive()
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .first_unanswered_ping
+                .is_some_and(|ping| ping.elapsed() >= SUSPECT_TIMEOUT)
     }
     pub fn stats(&self) -> SessionStats {
         let g = self.inner.lock().unwrap();
@@ -452,12 +480,19 @@ pub fn verify_psk(first_packet: &[u8], psk: [u8; 32]) -> Result<SessionId, Error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::{driver::dispatch_frame, packer::build_body_locked};
-    use crate::carrier::sim::SimCarrier;
+    use super::{
+        driver::{dispatch_frame, drain_stream_commands},
+        packer::build_body_locked,
+    };
+    use crate::carrier::{LossPattern, SimCarrier, SimConfig};
     use crate::config::TransportMode;
 
     fn session() -> Session {
-        Session::connect_pre_shared(SimCarrier::clean(), [0x42; 32], Config::default()).unwrap()
+        let carrier = SimCarrier::new(SimConfig {
+            loss: LossPattern::EveryNth(1),
+            ..Default::default()
+        });
+        Session::connect_pre_shared(carrier, [0x42; 32], Config::default()).unwrap()
     }
 
     fn queue_data(g: &mut SessionInner, sid: StreamId, len: usize) {
@@ -558,6 +593,115 @@ mod tests {
         );
         assert!(!g.streams.contains_key(&stream.stream_id));
         assert!(g.streams.contains_key(&sibling.stream_id));
+    }
+
+    #[test]
+    fn out_of_order_data_resets_the_stream() {
+        let session = session();
+        let stream = session.open_stream().unwrap();
+        let sid = stream.stream_id;
+        let mut g = session.inner.lock().unwrap();
+        dispatch_frame(
+            &mut g,
+            Frame::Data(DataFrame {
+                stream_id: sid.0,
+                offset: 1,
+                payload: vec![42],
+            }),
+        );
+        assert!(!g.streams.contains_key(&sid));
+        assert!(matches!(
+            g.outgoing.back(),
+            Some(Frame::ResetStream(r)) if r.code == 2
+        ));
+    }
+
+    #[test]
+    fn local_drop_resets_stream_blocked_on_credit() {
+        let session = session();
+        let stream = session.open_stream().unwrap();
+        let sid = stream.stream_id;
+        {
+            let mut g = session.inner.lock().unwrap();
+            let ds = g.streams.get_mut(&sid).unwrap();
+            ds.send_buf.resize(1024, 0x5a);
+            ds.send_offset = ds.send_limit;
+        }
+        drop(stream);
+        drain_stream_commands(&session.inner);
+        assert!(!session.inner.lock().unwrap().streams.contains_key(&sid));
+    }
+
+    #[test]
+    fn connection_close_requests_peer_shutdown() {
+        let session = session();
+        let mut g = session.inner.lock().unwrap();
+        assert!(dispatch_frame(
+            &mut g,
+            Frame::ConnectionClose(ConnectionCloseFrame {
+                code: 0,
+                reason: "done".into(),
+            }),
+        ));
+        assert!(g.closing);
+        assert_eq!(g.shutdown_reason, ShutdownReason::PeerShutdown);
+    }
+
+    #[test]
+    fn readiness_and_suspect_state_are_observable() {
+        let session = session();
+        assert!(matches!(
+            session.wait_ready(Duration::from_millis(10)),
+            Err(Error::Timeout(_))
+        ));
+        {
+            let mut g = session.inner.lock().unwrap();
+            g.stats.packets_recv = 1;
+            g.first_unanswered_ping = Some(Instant::now() - SUSPECT_TIMEOUT);
+        }
+        assert!(session.wait_ready(Duration::ZERO).is_ok());
+        assert!(session.is_suspect());
+        session.inner.lock().unwrap().first_unanswered_ping = None;
+        assert!(!session.is_suspect());
+    }
+
+    #[test]
+    fn control_frames_limit_bulk_data_in_the_same_packet() {
+        let session = session();
+        let stream = session.open_stream().unwrap();
+        let sid = stream.stream_id;
+        let mut g = session.inner.lock().unwrap();
+        g.outgoing.clear();
+        queue_data(&mut g, sid, 65536);
+        g.outgoing.push_back(Frame::Ping(PingFrame { echo: 7 }));
+        let packet = build_body_locked(&mut g, 65535, TransportMode::Balanced)
+            .unwrap()
+            .unwrap();
+        let (frames, _) =
+            Frame::parse_many(&packet.body[HEADER_LEN..], MAX_FRAMES_PER_PACKET).unwrap();
+        assert!(frames.iter().any(|f| matches!(f, Frame::Ping(_))));
+        let data_len: usize = frames
+            .iter()
+            .map(|f| match f {
+                Frame::Data(d) => d.payload.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(data_len > 0 && data_len <= 4 * 1024);
+
+        let packet = build_body_locked(&mut g, 65535, TransportMode::Balanced)
+            .unwrap()
+            .unwrap();
+        let (frames, _) =
+            Frame::parse_many(&packet.body[HEADER_LEN..], MAX_FRAMES_PER_PACKET).unwrap();
+        let data_len: usize = frames
+            .iter()
+            .map(|f| match f {
+                Frame::Data(d) => d.payload.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(data_len > 4 * 1024);
     }
 
     #[test]

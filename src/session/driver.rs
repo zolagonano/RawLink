@@ -94,9 +94,17 @@ pub(super) fn recv_loop<C: Carrier>(
             match carrier.recv() {
                 Ok(Some((_, mut bytes))) => {
                     read_count += 1;
-                    if let Err(e) = handle_packet(&inner, session_id, key, &mut replay, &mut bytes)
-                    {
-                        log::warn!("handle_packet: {e}");
+                    match handle_packet(&inner, session_id, key, &mut replay, &mut bytes) {
+                        Ok(true) => {
+                            signal_shutdown(&inner, &alive, ShutdownReason::PeerShutdown);
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            log::warn!("handle_packet: {e}");
+                            signal_shutdown(&inner, &alive, ShutdownReason::CarrierRecvError);
+                            return;
+                        }
                     }
                 }
                 Ok(None) => break,
@@ -276,7 +284,7 @@ fn handle_open_stream(inner: &Arc<Mutex<SessionInner>>) -> Result<Stream, Error>
     g.stats.streams_total += 1;
     Ok(stream)
 }
-fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
+pub(super) fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
     let mut g = inner.lock().unwrap();
     let send_window = g.config.windows.stream_send_window;
     let SessionInner {
@@ -296,6 +304,17 @@ fn drain_stream_commands(inner: &Arc<Mutex<SessionInner>>) {
             }
             recv.status != RecvStatus::Open
         };
+        if ds.dropped.load(std::sync::atomic::Ordering::Acquire)
+            && !ds.send_buf.is_empty()
+            && ds.send_offset >= ds.send_limit
+        {
+            outgoing.push_back(Frame::ResetStream(ResetStreamFrame {
+                stream_id: sid.0,
+                code: 0,
+                final_offset: ds.next_offset,
+            }));
+            return false;
+        }
         while (ds.send_buf.len() as u64) < send_window {
             match ds.rx_cmd.try_recv() {
                 Ok(StreamCommand::Write(data)) => {
@@ -372,7 +391,7 @@ pub(super) fn handle_packet(
     key: &TrafficKey,
     replay: &mut ReplayWindow,
     bytes: &mut [u8],
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let header = PacketHeader::parse(bytes)?;
     let pn = header.packet_number;
     let (aad, payload) = bytes.split_at_mut(HEADER_LEN);
@@ -386,25 +405,29 @@ pub(super) fn handle_packet(
         let plaintext = crypto::decrypt_in_place(key, pn, payload, aad)?;
         Frame::parse_many(plaintext, MAX_FRAMES_PER_PACKET)
     })();
+    let (frames, _) = decoded?;
     let mut g = inner.lock().unwrap();
     g.stats.packets_recv += 1;
-    let (frames, _) = decoded?;
     replay.mark(pn);
     g.last_recv = Instant::now();
     g.first_unanswered_ping = None;
     g.stats.bytes_recv += bytes.len() as u64;
+    let mut peer_closed = false;
     for frame in frames {
-        dispatch_frame(&mut g, frame);
+        if dispatch_frame(&mut g, frame) {
+            peer_closed = true;
+            break;
+        }
     }
     let waker = std::mem::take(&mut g.outgoing_added).then(|| Arc::clone(&g.waker));
     drop(g);
     if let Some(waker) = waker {
         waker.notify();
     }
-    Ok(())
+    Ok(peer_closed)
 }
 
-pub(super) fn dispatch_frame(g: &mut SessionInner, frame: Frame) {
+pub(super) fn dispatch_frame(g: &mut SessionInner, frame: Frame) -> bool {
     match frame {
         Frame::MaxStreamData(update) => {
             if let Some(ds) = g.streams.get_mut(&StreamId(update.stream_id)) {
@@ -415,7 +438,7 @@ pub(super) fn dispatch_frame(g: &mut SessionInner, frame: Frame) {
         Frame::Data(d) => {
             let sid = StreamId(d.stream_id);
             let Some(ds) = g.streams.get_mut(&sid) else {
-                return;
+                return false;
             };
             let mut recv = ds.recv.0.lock().unwrap();
             if recv.status != RecvStatus::Open
@@ -432,6 +455,9 @@ pub(super) fn dispatch_frame(g: &mut SessionInner, frame: Frame) {
                 if wake {
                     ds.recv.1.notify_all();
                 }
+            } else if !d.payload.is_empty() && d.offset != ds.recv_next_offset {
+                drop(recv);
+                reset_stream(g, sid, 2);
             }
         }
         Frame::OpenStream(o) => {
@@ -500,6 +526,54 @@ pub(super) fn dispatch_frame(g: &mut SessionInner, frame: Frame) {
             for ds in g.streams.values() {
                 ds.finish(RecvStatus::SessionClosed);
             }
+            return true;
         }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carrier::tcp::{TCP_MTU, TcpAddr};
+
+    struct BadPacketCarrier;
+    impl Carrier for BadPacketCarrier {
+        type Address = TcpAddr;
+
+        fn send(&self, _dst: TcpAddr, _pkt: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn recv(&self) -> Result<Option<(TcpAddr, Vec<u8>)>, Error> {
+            Ok(Some((
+                self.local_addr(),
+                vec![0; crate::config::HEADER_LEN + crate::config::AEAD_TAG_LEN],
+            )))
+        }
+        fn mtu(&self) -> usize {
+            TCP_MTU
+        }
+        fn send_mtu(&self) -> usize {
+            TCP_MTU
+        }
+        fn local_addr(&self) -> TcpAddr {
+            TcpAddr("127.0.0.1:1".parse().unwrap())
+        }
+        fn idle_tick(&self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn malformed_packet_is_fatal() {
+        let session =
+            Session::connect_pre_shared(BadPacketCarrier, [0x42; 32], Config::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while session.is_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!session.is_alive());
+        assert_eq!(session.shutdown_reason(), ShutdownReason::CarrierRecvError);
+        assert_eq!(session.stats().packets_recv, 0);
     }
 }

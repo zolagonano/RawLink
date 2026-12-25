@@ -287,6 +287,7 @@ fn run_server(args: ServerArgs) -> i32 {
             return 4;
         }
     };
+    let listener = Arc::new(listener);
     match &obfs {
         Some(rawlink::ObfsMode::Ssh(_)) => log::info!(
             "RawLink server listening on {} (tcp carrier, obfs=ssh '{}')",
@@ -307,8 +308,8 @@ fn run_server(args: ServerArgs) -> i32 {
     let active = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     loop {
-        let carrier = match listener.accept() {
-            Ok(c) => c,
+        let (stream, remote) = match listener.accept_raw() {
+            Ok(x) => x,
             Err(e) => {
                 log::warn!("accept: {e}");
                 // Backoff: a persistent accept error (EMFILE, hiccup) must
@@ -317,8 +318,10 @@ fn run_server(args: ServerArgs) -> i32 {
                 continue;
             }
         };
-        let peer = carrier.remote_addr().to_string();
-        if pending.load(std::sync::atomic::Ordering::Relaxed) >= rawlink::server::MAX_PENDING {
+        let peer = remote.to_string();
+        let current = pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if current >= rawlink::server::MAX_PENDING {
+            pending.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             log::warn!(
                 "pending limit {} reached, rejecting {}",
                 rawlink::server::MAX_PENDING,
@@ -330,12 +333,22 @@ fn run_server(args: ServerArgs) -> i32 {
         let config_clone = config.clone();
         let p = Arc::clone(&pending);
         let a = Arc::clone(&active);
-        if let Err(e) = thread::Builder::new()
+        let l = Arc::clone(&listener);
+        let spawned = thread::Builder::new()
             .name(format!("rl-srv-{peer}"))
             .spawn(move || {
+                let carrier = match l.handshake(stream, remote) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        p.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        log::debug!("handshake from {peer}: {e}");
+                        return;
+                    }
+                };
                 rawlink::server::handle_connection(carrier, peer, psk_copy, config_clone, &p, &a)
-            })
-        {
+            });
+        if let Err(e) = spawned {
+            pending.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             log::error!("spawn session thread: {e}");
         }
     }

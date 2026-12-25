@@ -122,12 +122,19 @@ fn config_validation() {
 }
 
 #[test]
-fn session_alive_check() {
+fn session_dies_on_authentication_error() {
     let psk = [0x55u8; 32];
     let carrier = SimCarrier::clean();
     let session = Session::connect_pre_shared(carrier, psk, Config::default()).unwrap();
-    thread::sleep(Duration::from_millis(50));
-    assert!(session.is_alive());
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while session.is_alive() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!session.is_alive());
+    assert_eq!(
+        session.shutdown_reason(),
+        rawlink::session::ShutdownReason::CarrierRecvError
+    );
     drop(session);
 }
 

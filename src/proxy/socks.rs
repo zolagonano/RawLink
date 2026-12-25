@@ -8,6 +8,7 @@
 //! `OPEN_TCP_RESPONSE` → reply → [`bridge::run`].
 use crate::bridge;
 use crate::client::TunnelManager;
+use crate::error::Error;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -24,6 +25,15 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// brief outages are invisible to applications; only a genuinely unreachable
 /// server fails the caller).
 const TUNNEL_WAIT: Duration = Duration::from_secs(5);
+
+fn retryable_setup_error(session_alive: bool, error: &Error) -> bool {
+    !session_alive
+        || matches!(
+            error,
+            Error::Application(msg)
+                if msg.contains("closed") || msg.contains("no live tunnel")
+        )
+}
 
 /// A parsed SOCKS5 CONNECT request, in OPEN_TCP wire form.
 pub struct Socks5Request {
@@ -130,56 +140,62 @@ pub fn serve_connection(mut io: TcpStream, manager: &TunnelManager) {
     };
     log::info!("SOCKS5 CONNECT (atyp={}, port={})", req.atyp, req.port);
 
-    let (session, stream) = match manager.open_stream(TUNNEL_WAIT) {
-        Ok(x) => x,
-        Err(e) => {
-            log::warn!("socks5: no tunnel available: {e}");
-            let mut out = io.try_clone().ok();
-            if let Some(o) = out.as_mut() {
-                let _ = reply(o, 0x01);
+    // A dead session gets one fresh stream; remote dial statuses are final.
+    let mut attempt = 0;
+    let (session, stream) = 'setup: loop {
+        attempt += 1;
+        let (session, stream) = match manager.open_stream(TUNNEL_WAIT) {
+            Ok(x) => x,
+            Err(e) => {
+                if attempt == 1 && retryable_setup_error(true, &e) {
+                    continue;
+                }
+                log::warn!("socks5: no tunnel available: {e}");
+                let mut out = io.try_clone().ok();
+                if let Some(o) = out.as_mut() {
+                    let _ = reply(o, 0x01);
+                }
+                return;
             }
-            return;
+        };
+        let stream = Arc::new(stream);
+
+        // Remote-dial RPC (OPEN_TCP → OPEN_TCP_RESPONSE, 30 s hard timeout
+        // inside the session library). The server's status byte maps 1:1 onto
+        // the SOCKS5 reply code.
+        let response = stream
+            .open_tcp(req.atyp, req.addr.clone(), req.port)
+            .and_then(|_| stream.wait_for_open_tcp_response());
+        match response {
+            Ok(resp) if resp.status == 0 => break 'setup (session, stream),
+            Ok(resp) => {
+                log::warn!(
+                    "socks5: dial failed: status={} reason={}",
+                    resp.status,
+                    resp.reason
+                );
+                let _ = stream.close();
+                let mut out = io.try_clone().ok();
+                if let Some(o) = out.as_mut() {
+                    let _ = reply(o, resp.status);
+                }
+                return;
+            }
+            Err(e) => {
+                let retry = attempt == 1 && retryable_setup_error(session.is_alive(), &e);
+                let _ = stream.close();
+                if retry {
+                    continue;
+                }
+                log::warn!("socks5: dial response: {e}");
+                let mut out = io.try_clone().ok();
+                if let Some(o) = out.as_mut() {
+                    let _ = reply(o, 0x01);
+                }
+                return;
+            }
         }
     };
-    let stream = Arc::new(stream);
-
-    // Remote-dial RPC (OPEN_TCP → OPEN_TCP_RESPONSE, 30 s hard timeout
-    // inside the session library). The server's status byte maps 1:1 onto
-    // the SOCKS5 reply code.
-    if let Err(e) = stream.open_tcp(req.atyp, req.addr.clone(), req.port) {
-        log::warn!("socks5: open_tcp: {e}");
-        let _ = stream.close();
-        let mut out = io.try_clone().ok();
-        if let Some(o) = out.as_mut() {
-            let _ = reply(o, 0x01);
-        }
-        return;
-    }
-    match stream.wait_for_open_tcp_response() {
-        Ok(resp) if resp.status == 0 => {}
-        Ok(resp) => {
-            log::warn!(
-                "socks5: dial failed: status={} reason={}",
-                resp.status,
-                resp.reason
-            );
-            let _ = stream.close();
-            let mut out = io.try_clone().ok();
-            if let Some(o) = out.as_mut() {
-                let _ = reply(o, resp.status);
-            }
-            return;
-        }
-        Err(e) => {
-            log::warn!("socks5: dial response: {e}");
-            let _ = stream.close();
-            let mut out = io.try_clone().ok();
-            if let Some(o) = out.as_mut() {
-                let _ = reply(o, 0x01);
-            }
-            return;
-        }
-    }
 
     let mut out = io.try_clone().ok();
     let ok = out
@@ -192,4 +208,33 @@ pub fn serve_connection(mut io: TcpStream, manager: &TunnelManager) {
     }
 
     bridge::run(io, stream, session.alive_flag());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_retry_requires_a_dead_or_closed_session() {
+        assert!(retryable_setup_error(
+            false,
+            &Error::Timeout("timed out".into())
+        ));
+        assert!(retryable_setup_error(
+            true,
+            &Error::Application("closed".into())
+        ));
+        assert!(!retryable_setup_error(
+            true,
+            &Error::Timeout("timed out".into())
+        ));
+        assert!(retryable_setup_error(
+            true,
+            &Error::Application("no live tunnel to server".into())
+        ));
+        assert!(!retryable_setup_error(
+            true,
+            &Error::Application("reset".into())
+        ));
+    }
 }

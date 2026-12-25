@@ -133,36 +133,8 @@ fn wait_until<F: Fn() -> bool>(deadline_ms: u64, f: F) -> bool {
     f()
 }
 
-/// Server-side accept + read worker. Collects each payload as a String and
-/// reports the exact sequence received — a duplicated DATA frame would show
-/// up as an extra entry.
-fn server_reader(server: Arc<Session>, n_streams: usize, tx: mpsc::Sender<Vec<(u16, String)>>) {
-    let mut received = Vec::new();
-    for _ in 0..n_streams {
-        let (stream, otc) = match server.accept_open_tcp() {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("server accept_open_tcp failed: {e}");
-                let _ = tx.send(received);
-                return;
-            }
-        };
-        match stream.read() {
-            Ok(b) if !b.is_empty() => {
-                received.push((otc.port, String::from_utf8_lossy(&b).into_owned()))
-            }
-            other => {
-                eprintln!("server stream read unexpected: {other:?}");
-                let _ = tx.send(received);
-                return;
-            }
-        }
-    }
-    let _ = tx.send(received);
-}
-
 #[test]
-fn duplicates_and_replays_do_not_corrupt_or_kill_session() {
+fn duplicate_packets_are_fatal_to_the_session() {
     init_log();
     let (ca, cb) = TestCarrier::pair(true /* duplicate_every */);
     let client = Arc::new(Session::connect_pre_shared(ca, PSK, Config::default()).unwrap());
@@ -170,36 +142,15 @@ fn duplicates_and_replays_do_not_corrupt_or_kill_session() {
     let server = Arc::new(Session::accept_pre_shared(cb, sid, PSK, Config::default()).unwrap());
     thread::sleep(Duration::from_millis(50));
 
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || server_reader(server, 2, tx));
-
-    // Stream 1: open + dial + write.
-    let s1 = client.open_stream().unwrap();
-    s1.open_tcp(1, vec![127, 0, 0, 1], 8080).unwrap();
-    s1.write(b"payload-one").unwrap();
-
-    // Stream 2 on the SAME session — exercises the duplicate-OPEN_TCP
-    // regression: the duplicated OPEN_TCP for stream 1 must NOT kill the
-    // accept loop, otherwise this second accept never completes.
-    let s2 = client.open_stream().unwrap();
-    s2.open_tcp(1, vec![127, 0, 0, 1], 8081).unwrap();
-    s2.write(b"payload-two").unwrap();
-
-    let mut got = rx
-        .recv_timeout(Duration::from_secs(15))
-        .expect("server reader did not finish in time");
-    // Independent streams can be accepted in either order.
-    got.sort_by_key(|(port, _)| *port);
+    assert!(wait_until(5000, || !server.is_alive()));
     assert_eq!(
-        got,
-        vec![(8080, "payload-one".into()), (8081, "payload-two".into())],
-        "duplicated packets corrupted the stream data or killed the accept loop"
+        server.shutdown_reason(),
+        rawlink::session::ShutdownReason::CarrierRecvError
     );
-    assert!(client.is_alive());
 }
 
 #[test]
-fn replayed_authenticated_packet_is_processed_exactly_once() {
+fn replayed_authenticated_packet_is_fatal() {
     init_log();
     let (ca, cb) = TestCarrier::pair(false);
     // Clone BEFORE the carrier moves into the session — the clone's send()
@@ -240,16 +191,11 @@ fn replayed_authenticated_packet_is_processed_exactly_once() {
         "replayed packet was processed a second time — replay protection missing"
     );
 
-    // A NEW packet (pn=3) must still flow: rejection isn't a session kill.
-    let body2 = ping_body(0..100, 0xbeef_0000);
-    let wire2 = craft_packet(sid_u64, 3, &body2);
-    injector.send(injector.local_addr(), &wire2).unwrap();
-    assert!(
-        wait_until(5000, || client.stats().pongs_recv == 201),
-        "session broken after replay rejection (pongs_recv={})",
-        client.stats().pongs_recv
+    assert!(wait_until(5000, || !server.is_alive()));
+    assert_eq!(
+        server.shutdown_reason(),
+        rawlink::session::ShutdownReason::CarrierRecvError
     );
-    assert!(server.is_alive() && client.is_alive());
 }
 
 #[test]
@@ -527,7 +473,7 @@ fn receiver_accepts_throughput_frame_counts_and_rejects_over_limit() {
     );
 
     // Over the protocol cap: 2000 ping frames must be REJECTED as a unit
-    // (no pongs from that packet), and the session must stay alive.
+    // (no pongs from that packet), and the corrupted session must shut down.
     let wire2 = craft_packet(sid_u64, 3, &ping_body(0..2000, 0xbeef_0000));
     injector.send(injector.local_addr(), &wire2).unwrap();
 
@@ -537,8 +483,9 @@ fn receiver_accepts_throughput_frame_counts_and_rejects_over_limit() {
         101,
         "over-limit packet must be rejected as a whole"
     );
-    assert!(
-        server.is_alive() && client.is_alive(),
-        "session must survive an over-limit packet"
+    assert!(wait_until(5000, || !server.is_alive()));
+    assert_eq!(
+        server.shutdown_reason(),
+        rawlink::session::ShutdownReason::CarrierRecvError
     );
 }
