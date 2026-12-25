@@ -43,6 +43,7 @@ pub(super) fn build_body_locked(
     body.resize(HEADER_LEN, 0);
     let mut frame_count = 0usize;
     let mut pings = 0;
+    let mut control_bearing = false;
     {
         let max_frames = mode.max_frames_per_packet();
         let max_body = carrier_mtu.saturating_sub(crate::config::AEAD_TAG_LEN);
@@ -58,27 +59,53 @@ pub(super) fn build_body_locked(
             if matches!(f, Frame::Ping(_)) {
                 pings += 1;
             }
+            control_bearing |= matches!(
+                &f,
+                Frame::Ping(_)
+                    | Frame::Pong(_)
+                    | Frame::MaxStreamData(_)
+                    | Frame::OpenTcp(_)
+                    | Frame::OpenTcpResponse(_)
+                    | Frame::ResetStream(_)
+            );
             f.encode_into(&mut body);
             frame_count += 1;
         }
+        let data_cap = if control_bearing {
+            4 * 1024
+        } else {
+            usize::MAX
+        };
+        let mut data_bytes = 0usize;
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let start = StreamId(g.send_cursor.map_or(0, |id| id.0.wrapping_add(1)));
         'pull: while frame_count < max_frames {
+            if data_bytes >= data_cap {
+                break 'pull;
+            }
             let mut progressed = false;
             for range in [(Included(start), Unbounded), (Unbounded, Excluded(start))] {
                 for (sid, ds) in g.streams.range_mut(range) {
                     if frame_count >= max_frames {
                         break;
                     }
+                    let data_space = data_cap.saturating_sub(data_bytes);
+                    if data_space == 0 {
+                        break 'pull;
+                    }
                     let packet_space = max_body.saturating_sub(body.len() + 15);
                     if packet_space == 0 {
                         break 'pull;
                     }
-                    let n = packet_space.min(MAX_DATA_FRAME).min(ds.send_buf.len()).min(
-                        ds.send_limit
-                            .saturating_sub(ds.send_offset)
-                            .min(usize::MAX as u64) as usize,
-                    );
+                    let n = packet_space
+                        .min(data_space)
+                        .min(MAX_DATA_FRAME)
+                        .min(ds.send_buf.len())
+                        .min(
+                            ds.send_limit
+                                .saturating_sub(ds.send_offset)
+                                .min(usize::MAX as u64) as usize,
+                        );
                     if n == 0 {
                         continue;
                     }
@@ -90,6 +117,7 @@ pub(super) fn build_body_locked(
                     body.extend_from_slice(&b[..n - first]);
                     ds.send_buf.drain(..n);
                     ds.send_offset += n as u64;
+                    data_bytes += n;
                     frame_count += 1;
                     progressed = true;
                 }

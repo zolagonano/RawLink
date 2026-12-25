@@ -533,15 +533,17 @@ impl TcpListenerCarrier {
         })
     }
     pub fn accept(&self) -> Result<TcpCarrier, Error> {
-        let (s, _peer) = self
-            .listener
+        let (stream, remote) = self.accept_raw()?;
+        self.handshake(stream, remote)
+    }
+    pub fn accept_raw(&self) -> Result<(TcpStream, SocketAddr), Error> {
+        self.listener
             .accept()
-            .map_err(|e| Error::Carrier(CarrierError::new("tcp", "accept", format!("{e}"))))?;
-        let remote = s
-            .peer_addr()
-            .map_err(|e| Error::Carrier(CarrierError::new("tcp", "peer_addr", format!("{e}"))))?;
+            .map_err(|e| Error::Carrier(CarrierError::new("tcp", "accept", format!("{e}"))))
+    }
+    pub fn handshake(&self, stream: TcpStream, remote: SocketAddr) -> Result<TcpCarrier, Error> {
         let obfs = self.obfs.clone();
-        self_from_connected(s, remote, self.psk, obfs, None, None)
+        self_from_connected(stream, remote, self.psk, obfs, None, None)
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.local.0
@@ -643,6 +645,25 @@ mod tests {
             client.set_upload_pacer(None);
             assert_eq!(client.send_mtu(), TCP_MTU);
         }
+    }
+
+    #[test]
+    fn accept_raw_defers_obfs_handshake() {
+        let psk = [0x42; 32];
+        let mode = ObfsMode::Rand(obfs::ObfsConfig::default());
+        let listener =
+            TcpListenerCarrier::bind_obfs("127.0.0.1:0".parse().unwrap(), &psk, &mode).unwrap();
+        let addr = listener.local_addr();
+        let client_mode = mode.clone();
+        let client = std::thread::spawn(move || {
+            TcpCarrier::connect_obfs(addr, &psk, &[0; 8], &client_mode).unwrap()
+        });
+        let (stream, remote) = listener.accept_raw().unwrap();
+        let server = std::thread::spawn(move || listener.handshake(stream, remote).unwrap());
+        let client = client.join().unwrap();
+        let server = server.join().unwrap();
+        assert_eq!(client.remote_addr(), server.local_addr().0);
+        assert_eq!(server.remote_addr(), client.local_addr().0);
     }
 
     #[test]

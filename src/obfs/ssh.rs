@@ -59,6 +59,7 @@ use rand::RngCore;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 /// The obfs handshakes run with their own deadline, independent of the
 /// session's carrier poll cadence (mirrors `obfs::HANDSHAKE_TIMEOUT`).
@@ -193,6 +194,37 @@ fn signature_bytes(prk: &[u8; 32], q_c: &[u8; 32], f: &[u8; 32]) -> [u8; 64] {
     out
 }
 
+fn hostkey_blob(prk: &[u8; 32]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(4 + 11 + 4 + 32);
+    push_name_list(&mut blob, "ssh-ed25519");
+    blob.extend_from_slice(&32u32.to_be_bytes());
+    blob.extend_from_slice(&hostkey_bytes(prk));
+    blob
+}
+
+fn signature_blob(prk: &[u8; 32], q_c: &[u8; 32], f: &[u8; 32]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(4 + 11 + 4 + 64);
+    push_name_list(&mut blob, "ssh-ed25519");
+    blob.extend_from_slice(&64u32.to_be_bytes());
+    blob.extend_from_slice(&signature_bytes(prk, q_c, f));
+    blob
+}
+
+fn verify_peer_identity(
+    prk: &[u8; 32],
+    q_c: &[u8; 32],
+    f: &[u8; 32],
+    k_s: &[u8],
+    sig: &[u8],
+) -> Result<(), Error> {
+    let verified = bool::from(k_s.ct_eq(&hostkey_blob(prk)))
+        && bool::from(sig.ct_eq(&signature_blob(prk, q_c, f)));
+    if !verified {
+        return Err(Error::Auth("obfs-ssh: peer identity mismatch".into()));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // SSH binary packet + message builders
 // ---------------------------------------------------------------------------
@@ -294,16 +326,8 @@ fn dh_init_payload(q_c: &[u8; 32]) -> Vec<u8> {
 /// `f` is the server's fresh random; `sig` is an ssh-ed25519-shaped
 /// signature blob (algorithm name + 64 keyed-random bytes).
 fn dh_reply_payload(prk: &[u8; 32], q_c: &[u8; 32], f: &[u8; 32]) -> Vec<u8> {
-    let hk = hostkey_bytes(prk);
-    let sig = signature_bytes(prk, q_c, f);
-    let mut k_s = Vec::with_capacity(4 + 11 + 4 + 32);
-    push_name_list(&mut k_s, "ssh-ed25519");
-    k_s.extend_from_slice(&32u32.to_be_bytes());
-    k_s.extend_from_slice(&hk);
-    let mut sig_blob = Vec::with_capacity(4 + 11 + 4 + 64);
-    push_name_list(&mut sig_blob, "ssh-ed25519");
-    sig_blob.extend_from_slice(&64u32.to_be_bytes());
-    sig_blob.extend_from_slice(&sig);
+    let k_s = hostkey_blob(prk);
+    let sig_blob = signature_blob(prk, q_c, f);
     let mut p = Vec::with_capacity(1 + (4 + 51) + (4 + 32) + (4 + 83));
     p.push(MSG_KEX_DH_REPLY);
     p.extend_from_slice(&(k_s.len() as u32).to_be_bytes());
@@ -410,8 +434,8 @@ fn parse_dh_init(p: &[u8]) -> Result<[u8; 32], Error> {
     Ok(p[5..37].try_into().unwrap())
 }
 
-/// Validate a DH_REPLY's string structure and return the 32-byte `f`.
-fn parse_dh_reply(p: &[u8]) -> Result<[u8; 32], Error> {
+/// Validate a DH_REPLY's string structure and return `f`, host key and signature.
+fn parse_dh_reply(p: &[u8]) -> Result<([u8; 32], Vec<u8>, Vec<u8>), Error> {
     expect_msg_type(p, MSG_KEX_DH_REPLY, "DH_REPLY")?;
     let take_str = |off: usize, p: &[u8]| -> Result<(usize, Vec<u8>), Error> {
         if off + 4 > p.len() {
@@ -425,13 +449,13 @@ fn parse_dh_reply(p: &[u8]) -> Result<[u8; 32], Error> {
         }
         Ok((off + 4 + l, p[off + 4..off + 4 + l].to_vec()))
     };
-    let (off, _k_s) = take_str(1, p)?;
+    let (off, k_s) = take_str(1, p)?;
     let (off, f) = take_str(off, p)?;
-    let (_off, _sig) = take_str(off, p)?;
+    let (_off, sig) = take_str(off, p)?;
     if f.len() != 32 {
         return Err(Error::Malformed("obfs-ssh: DH_REPLY f length != 32".into()));
     }
-    Ok(f.try_into().unwrap())
+    Ok((f.try_into().unwrap(), k_s, sig))
 }
 
 /// sshd-style quiet close: shutdown the write side and drain briefly so
@@ -497,14 +521,15 @@ pub fn client_handshake(
 
     // Flight 4: DH_REPLY carries the server's fresh random.
     let p = read_packet(&mut stream)?;
-    let f = parse_dh_reply(&p)?;
+    let (f, k_s, sig) = parse_dh_reply(&p)?;
+    let prk = ssh_prk(psk);
+    verify_peer_identity(&prk, &q_c, &f, &k_s, &sig)?;
     // (server NEWKEYS follows immediately — read after we commit our side)
     let p = read_packet(&mut stream)?;
     expect_msg_type(&p, MSG_NEWKEYS, "NEWKEYS")?;
 
     // Commit: NEWKEYS + (optionally) the RawLink hello as the first
     // "encrypted" frame, riding the same flight.
-    let prk = ssh_prk(psk);
     let (c2s, s2c) = derive_stream_keys(&prk, &q_c, &f);
     stream
         .write_all(&newkeys_packet())
@@ -661,6 +686,39 @@ mod tests {
     }
 
     #[test]
+    fn dh_reply_identity_is_verified() {
+        let prk = ssh_prk(&[3u8; 32]);
+        let q_c = [0xABu8; 32];
+        let f = [0xCDu8; 32];
+        let payload = dh_reply_payload(&prk, &q_c, &f);
+        let (parsed_f, k_s, sig) = parse_dh_reply(&payload).unwrap();
+        assert_eq!(parsed_f, f);
+        verify_peer_identity(&prk, &q_c, &f, &k_s, &sig).unwrap();
+        assert!(matches!(
+            verify_peer_identity(&ssh_prk(&[9u8; 32]), &q_c, &f, &k_s, &sig),
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(
+            verify_peer_identity(&prk, &[0x11; 32], &f, &k_s, &sig),
+            Err(Error::Auth(_))
+        ));
+        let mut bad_hostkey = k_s.clone();
+        let last = bad_hostkey.len() - 1;
+        bad_hostkey[last] ^= 1;
+        assert!(matches!(
+            verify_peer_identity(&prk, &q_c, &f, &bad_hostkey, &sig),
+            Err(Error::Auth(_))
+        ));
+        let mut bad_signature = sig;
+        let last = bad_signature.len() - 1;
+        bad_signature[last] ^= 1;
+        assert!(matches!(
+            verify_peer_identity(&prk, &q_c, &f, &k_s, &bad_signature),
+            Err(Error::Auth(_))
+        ));
+    }
+
+    #[test]
     fn dh_messages_round_trip_through_parsers() {
         let q_c = [0xABu8; 32];
         let p = dh_init_payload(&q_c);
@@ -668,7 +726,7 @@ mod tests {
         let prk = ssh_prk(&[3u8; 32]);
         let f = [0xCDu8; 32];
         let r = dh_reply_payload(&prk, &q_c, &f);
-        assert_eq!(parse_dh_reply(&r).unwrap(), f);
+        assert_eq!(parse_dh_reply(&r).unwrap().0, f);
         // Structural corruption is rejected.
         let mut bad = r.clone();
         bad[1] = 0xFF; // K_S length broken

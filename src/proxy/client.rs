@@ -197,6 +197,12 @@ impl TunnelManager {
                         }
                         thread::sleep(Duration::from_millis(25));
                     }
+                    Err(e @ Error::Application(_)) => {
+                        if Instant::now() >= deadline {
+                            return Err(e);
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
                     Err(e) => return Err(e),
                 }
             } else {
@@ -221,27 +227,32 @@ impl TunnelManager {
     /// round-robin so equal tunnels share traffic. `None` while reconnecting.
     pub fn least_loaded(&self) -> Option<Arc<Session>> {
         let state = self.state.lock().unwrap();
-        let mut best: Option<(Arc<Session>, u32)> = None;
-        for s in state.tunnels.iter() {
-            if !s.is_alive() {
-                continue;
-            }
-            let load = s.stats().streams_open;
-            best = match best {
-                None => Some((Arc::clone(s), load)),
-                Some((_, l)) if load < l => Some((Arc::clone(s), load)),
-                Some((_, l)) if load == l => {
-                    // round-robin tie-break
-                    if self.rr.fetch_add(1, Ordering::Relaxed) & 1 == 1 {
-                        Some((Arc::clone(s), load))
-                    } else {
-                        best
-                    }
+        for healthy in [true, false] {
+            let mut best: Option<(Arc<Session>, u32)> = None;
+            for s in state.tunnels.iter() {
+                if !s.is_alive() || s.is_suspect() == healthy {
+                    continue;
                 }
-                _ => best,
-            };
+                let load = s.stats().streams_open;
+                best = match best {
+                    None => Some((Arc::clone(s), load)),
+                    Some((_, l)) if load < l => Some((Arc::clone(s), load)),
+                    Some((_, l)) if load == l => {
+                        // round-robin tie-break
+                        if self.rr.fetch_add(1, Ordering::Relaxed) & 1 == 1 {
+                            Some((Arc::clone(s), load))
+                        } else {
+                            best
+                        }
+                    }
+                    _ => best,
+                };
+            }
+            if best.is_some() {
+                return best.map(|(s, _)| s);
+            }
         }
-        best.map(|(s, _)| s)
+        None
     }
 }
 impl Drop for TunnelManager {
@@ -291,14 +302,21 @@ fn maintenance_loop(mgr: Arc<TunnelManager>, stop_rx: mpsc::Receiver<()>) {
                     .map(|s| Duration::from_millis(s.stats().session_uptime_ms))
                     .max()
                     .unwrap_or(Duration::ZERO);
-                state.backoff = jittered(next_backoff(
-                    state.backoff,
-                    Some(longest_lived),
-                    cfg.min_backoff,
-                    cfg.max_backoff,
-                    cfg.backoff_reset_after,
-                ));
-                state.next_attempt = now + state.backoff;
+                if longest_lived >= cfg.backoff_reset_after
+                    && !state.tunnels.iter().any(|s| s.is_alive())
+                {
+                    state.backoff = cfg.min_backoff;
+                    state.next_attempt = now;
+                } else {
+                    state.backoff = jittered(next_backoff(
+                        state.backoff,
+                        Some(longest_lived),
+                        cfg.min_backoff,
+                        cfg.max_backoff,
+                        cfg.backoff_reset_after,
+                    ));
+                    state.next_attempt = now + state.backoff;
+                }
                 for s in &now_dead {
                     log::warn!(
                         "tunnel id={} lost after {:?} (reason={:?})",
@@ -310,7 +328,7 @@ fn maintenance_loop(mgr: Arc<TunnelManager>, stop_rx: mpsc::Receiver<()>) {
                 log::warn!(
                     "{} tunnel(s) lost — reconnecting in {:?}",
                     now_dead.len(),
-                    state.backoff
+                    state.next_attempt.saturating_duration_since(now)
                 );
             }
         }
@@ -348,7 +366,7 @@ fn maintenance_loop(mgr: Arc<TunnelManager>, stop_rx: mpsc::Receiver<()>) {
                             cfg.max_backoff,
                             cfg.backoff_reset_after,
                         ));
-                        state.next_attempt = now + state.backoff;
+                        state.next_attempt = Instant::now() + state.backoff;
                         log::warn!("connect: {e} — retrying in {:?}", state.backoff);
                     }
                 }
@@ -358,13 +376,14 @@ fn maintenance_loop(mgr: Arc<TunnelManager>, stop_rx: mpsc::Receiver<()>) {
         // ---- 3) Scale out when every tunnel is near the stream cap. ----
         let want_scale_out = {
             let state = mgr.state.lock().unwrap();
-            state.tunnels.len() < max_tunnels
+            let tunnels = &state.tunnels;
+            let all_busy =
+                !tunnels.is_empty() && tunnels.iter().all(|s| s.stats().streams_open >= threshold);
+            let all_suspect = !tunnels.is_empty() && tunnels.iter().all(|s| s.is_suspect());
+            tunnels.len() < max_tunnels
                 && now >= state.scale_retry_at
-                && state.tunnels.iter().all(|s| s.is_alive())
-                && state
-                    .tunnels
-                    .iter()
-                    .any(|s| s.stats().streams_open >= threshold)
+                && tunnels.iter().all(|s| s.is_alive())
+                && (all_busy || all_suspect)
         };
         if want_scale_out {
             let load = mgr
@@ -394,7 +413,7 @@ fn maintenance_loop(mgr: Arc<TunnelManager>, stop_rx: mpsc::Receiver<()>) {
                 }
                 Err(e) => {
                     log::warn!("scale-out dial failed: {e} — retrying in {SCALE_RETRY:?}");
-                    mgr.state.lock().unwrap().scale_retry_at = now + SCALE_RETRY;
+                    mgr.state.lock().unwrap().scale_retry_at = Instant::now() + SCALE_RETRY;
                 }
             }
         }
@@ -460,7 +479,7 @@ pub fn dial(cfg: &TunnelConfig) -> Result<Session, Error> {
 }
 
 fn dial_with_pacer(cfg: &TunnelConfig, pacer: Option<Arc<UploadPacer>>) -> Result<Session, Error> {
-    match &cfg.obfs {
+    let session = match &cfg.obfs {
         None => {
             let sid = crate::session::SessionId::generate();
             let carrier = TcpCarrier::connect(cfg.server, &cfg.psk, sid.as_bytes())?;
@@ -493,7 +512,9 @@ fn dial_with_pacer(cfg: &TunnelConfig, pacer: Option<Arc<UploadPacer>>) -> Resul
             carrier.set_upload_pacer(pacer);
             Session::connect_pre_shared_preamble(carrier, cfg.psk, cfg.session.clone(), sid)
         }
-    }
+    }?;
+    session.wait_ready(Duration::from_secs(5))?;
+    Ok(session)
 }
 
 #[cfg(test)]

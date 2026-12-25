@@ -32,6 +32,7 @@ pub struct Stream {
     recv: Arc<(Mutex<StreamRecvState>, Condvar)>,
     inner: Weak<Mutex<SessionInner>>,
     waker: Arc<SendWaker>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Debug)]
 pub enum StreamCommand {
@@ -146,6 +147,8 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.tx_cmd.try_send(StreamCommand::Drop);
         self.waker.notify();
     }
@@ -161,6 +164,8 @@ pub(super) struct DriverStream {
     pub(super) fin_sent: bool,
     pub(super) close_stream_sent: bool,
     pub(super) handle_dropped: bool,
+    pub(super) dropped: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) credit_stalled_since: Option<Instant>,
     socket: Weak<TcpStream>,
     pub(super) recv_next_offset: u64,
     pub(super) send_limit: u64,
@@ -179,6 +184,8 @@ impl DriverStream {
             fin_sent: false,
             close_stream_sent: false,
             handle_dropped: false,
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            credit_stalled_since: None,
             socket: Weak::new(),
             recv_next_offset: 0,
             send_limit: STREAM_RECV_WINDOW,
@@ -197,6 +204,7 @@ impl DriverStream {
             recv: Arc::clone(&self.recv),
             inner: Arc::downgrade(inner),
             waker,
+            dropped: Arc::clone(&self.dropped),
         })
     }
     pub(super) fn finish(&self, status: RecvStatus) {
